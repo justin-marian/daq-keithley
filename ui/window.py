@@ -1,0 +1,273 @@
+"""Compose and launch the oscilloscope."""
+
+import argparse
+import logging
+import sys
+from pathlib import Path
+from typing import Self
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
+from PySide6.QtGui import QCloseEvent
+from PySide6.QtGui import QFont
+from PySide6.QtGui import QFontDatabase
+from PySide6.QtGui import QIcon
+from PySide6.QtGui import QPalette
+from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QFrame
+from PySide6.QtWidgets import QHBoxLayout
+from PySide6.QtWidgets import QLabel
+from PySide6.QtWidgets import QScrollArea
+from PySide6.QtWidgets import QVBoxLayout
+from PySide6.QtWidgets import QWidget
+
+from matplotlib import get_data_path
+from qtawesome import icon
+
+from ui.controller import ScopeController
+from ui.metrics import Metrics
+from ui.settings import Settings
+
+from ui.widgets import button
+from ui.widgets import label
+
+from ui.theme import KEITHLEY_RED
+from ui.theme import build_palette
+from ui.theme import controls
+
+from ui.waveform import Waveform
+
+
+def configure_appearance(app: QApplication):
+    """
+    Apply the Fusion style, the DejaVu type, and the theme palette.
+
+    Fusion is used in both themes so controls render identically across platforms.
+    The fonts are loaded from the copy Matplotlib already ships, so a PNG exported by Matplotlib uses the same face as the window.
+    """
+    app.setStyle("Fusion")
+
+    # The on-screen chrome share one typeface without shipping our own copy.
+    data_path = get_data_path()
+    fonts: Path = Path(data_path) / "fonts" / "ttf"
+    for filename in ("DejaVuSans.ttf", "DejaVuSans-Bold.ttf"):
+        font_path: Path = fonts / filename
+        font_file = str(font_path)
+        QFontDatabase.addApplicationFont(font_file)
+
+    base_font = QFont("DejaVu Sans", 10)
+    app.setFont(base_font)
+
+    # Build the palette from the application's current one so any platform values the theme does not override are preserved.
+    palette = app.palette()
+    palette = build_palette(palette)
+    app.setPalette(palette)
+
+
+class ScopeWindow(QWidget):
+    """Lay out the instrument controls, readouts, and waveform."""
+
+    def __init__(self: Self, resource: str | None = None):
+        super().__init__()
+
+        brand_icon: QIcon = icon("mdi6.waveform", color=KEITHLEY_RED)
+        self.setWindowTitle("Current Oscilloscope | Keithley DAQ6510")
+        self.setWindowIcon(brand_icon)
+        self.setMinimumSize(720, 600)
+        self.resize(880, 960)
+
+        # Let advanced settings expand without forcing the window to grow.
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+
+        # QScrollArea scrolls one child. Put every section on the same page.
+        page = QWidget()
+        scroll.setWidget(page)
+
+        # Fill the host window with the viewport. The page supplies the padding.
+        body = QVBoxLayout(self)
+        body.setContentsMargins(0, 0, 0, 0)
+        body.addWidget(scroll)
+
+        # Stack the sections inside the viewport so their spacing scrolls with the page.
+        content = QVBoxLayout(page)
+        content.setContentsMargins(22, 18, 22, 18)
+        content.setSpacing(12)
+
+        header = self.header()
+        content.addLayout(header)
+        self.settings = Settings()
+        content.addWidget(self.settings)
+
+        graph_heading = QHBoxLayout()
+        graph_title = label("Live current waveform", size=12, bold=True)
+        graph_heading.addWidget(graph_title)
+        graph_heading.addStretch()
+
+        self.channel = label("", muted=True)
+        graph_heading.addWidget(self.channel)
+        content.addLayout(graph_heading)
+
+        self.waveform = Waveform()
+        content.addWidget(self.waveform)
+        actions = self.action_bar()
+        content.addLayout(actions)
+
+        self.message = label("Start to connect to the DAQ6510. Record saves an acquisition to CSV.", muted=True)
+        self.message.setWordWrap(True)
+        content.addWidget(self.message)
+
+        self.metrics = Metrics()
+        content.addWidget(self.metrics)
+        content.addStretch()
+        # The controller connects signals to controls only after every control exists.
+        self.controller = ScopeController(self, resource)
+
+    def header(self: Self) -> QHBoxLayout:
+        """
+        Build the top row: brand mark, title block, and connection status.
+
+        Three groups laid left to right:
+           * The mark is the window icon reused at pixel size; 
+           * The middle block stacks the product title over a one-line description;
+           * The right side reports connection state;
+
+        The status starts as "Disconnected" so the window is never briefly blank before the controller runs.
+        """
+        heading = QHBoxLayout()
+        heading.setSpacing(10)
+
+        # Brand mark: the window icon rendered at 32 px for the header row.
+        mark = QLabel()
+        brand_icon = self.windowIcon()
+        mark_image = brand_icon.pixmap(32, 32)
+        mark.setPixmap(mark_image)
+        heading.addWidget(mark)
+
+        # Title block: product name above the one-line description of what the instrument setup is.
+        titles = QVBoxLayout()
+        titles.setSpacing(1)
+        title = label("Current Oscilloscope", size=21, bold=True)
+        subtitle = label("Keithley DAQ6510 \u00b7 DC voltage across a shunt", muted=True)
+        titles.addWidget(title)
+        titles.addWidget(subtitle)
+        heading.addLayout(titles)
+
+        # Push the status group to the far right.
+        heading.addStretch()
+
+        # Status group: icon and text kept vertically centered on the row.
+        self.status_icon = QLabel()
+        self.status = label("", bold=True)
+        heading.addWidget(self.status_icon, alignment=Qt.AlignmentFlag.AlignVCenter)
+        heading.addWidget(self.status, alignment=Qt.AlignmentFlag.AlignVCenter)
+
+        # Seed with a disconnected state so the window does not flash an empty
+        # status between construction and the controller's first update.
+        self.set_status("Disconnected", "mdi6.lan-disconnect")
+
+        return heading
+
+    def action_bar(self: Self) -> QHBoxLayout:
+        """
+        Build the row of capture controls under the waveform.
+
+        Two groups: 
+           * The run controls (start, pause, stop, record) drive the capture lifecycle; 
+           * The export controls (CSV, PNG);
+        Save what has already been captured.
+
+        Start is styled as the primary action so the operator's eye lands on it first.
+        """
+        controls = QHBoxLayout()
+        controls.setSpacing(7)
+
+        # Run controls: Start is primary; the others are neutral because they only make sense once a run exists.
+        self.start = button("Start", "mdi6.play-circle-outline", primary=True)
+        self.pause = button("Pause", "mdi6.pause-circle-outline")
+        self.stop = button("Stop", "mdi6.stop-circle-outline")
+        self.record = button("Record", "mdi6.record-circle-outline")
+
+        # Export controls: act on the current capture without changing its state.
+        self.csv = button("Export CSV", "mdi6.download-outline")
+        self.png = button("Save PNG", "mdi6.image-outline")
+
+        # One loop over the same order the buttons were constructed in, so adding a button above only requires appending it here.
+        run_controls = (self.start, self.pause, self.stop, self.record)
+        export_controls = (self.csv, self.png)
+        for control in (*run_controls, *export_controls):
+            controls.addWidget(control)
+
+        controls.addStretch()
+        return controls
+
+    def set_status(self: Self, text: str, glyph: str, detail: str = "", color: str | None = None):
+        """
+        Update the connection indicator in the header.
+        Glyph, text, and label foreground share one color so a status change  reads as a single signal.
+        The color defaults to the theme's muted ink.
+        """
+        # Resolved at call time, not import time, so the fallback tracks the theme the application is actually using.
+        status_color = color if color is not None else controls()["muted_ink"]
+
+        # Icon and label foreground move together: one color, one status.
+        status_icon: QIcon = icon(glyph, color=status_color)
+        status_image = status_icon.pixmap(18, 18)
+        self.status_icon.setPixmap(status_image)
+
+        palette = self.status.palette()
+        palette_color = QColor(status_color)
+        palette.setColor(QPalette.ColorRole.WindowText, palette_color)
+
+        self.status.setPalette(palette)
+        self.status.setText(text)
+        self.status.setToolTip(detail)
+
+    def closeEvent(self: Self, event: QCloseEvent):
+        """
+        Defer the window close while a capture is still running.
+
+        - A capture holds the VISA session and the scratch CSV open.
+        - Closing the window out from under it would kill the worker mid-write.
+        - The controller is asked first: 
+            * True means the window can close now.
+            * False means an orderly shutdown has started; the controller re-asks once the worker exits.
+        """
+        if self.controller.close():
+            event.accept()
+        else:
+            event.ignore()
+
+
+def launch_ui(argv: list[str] | None = None) -> int:
+    """
+    Start the Qt application and run its event loop until the window closes.
+
+    Parses the UI-only options, seeds logging, and applies the theme before
+    the window is built so its first paint already uses the chosen palette.
+
+    Returns the event loop's exit code.
+    """
+    parser = argparse.ArgumentParser(description="Current measurement with Keithley DAQ6510.")
+    parser.add_argument("--resource", help="Exact VISA resource string. USB is auto-detected by default.")
+    parser.add_argument("--debug", action="store_true", help="Log SCPI and VISA operations.")
+
+    args = parser.parse_args(argv)
+    resource: str | None = args.resource
+
+    log_level: int = logging.DEBUG if args.debug else logging.INFO
+    logging.basicConfig(level=log_level, format="%(message)s")
+
+    qt_args: list[str] = [sys.argv[0]]
+    app = QApplication(qt_args)
+
+    # Theme must be applied before the window is built: 
+    # widgets read the palette once at construction and will not repaint on a later change.
+    configure_appearance(app)
+
+    window = ScopeWindow(resource)
+    window.show()
+
+    exit_code = app.exec()
+    return exit_code
