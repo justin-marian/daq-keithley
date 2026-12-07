@@ -1,55 +1,66 @@
 # Keithley DAQ6510 Current Oscilloscope
 
-The oscilloscope plots DC current measured across a shunt on a mapped DAQ6510 channel. The GUI and command line share the instrument driver, acquisition setup, buffer streamer, and current conversion.
+[![GitHub repository](https://img.shields.io/badge/GitHub-daq--keithley-181717?style=flat&logo=github&logoColor=white)](https://github.com/justin-marian/daq-keithley) [![Keithley DAQ6510](https://img.shields.io/badge/Keithley-DAQ6510-A52637?style=flat)](https://www.tek.com/en/products/keithley/digital-multimeter/keithley-daq6510) [![Safety warning](https://img.shields.io/badge/Safety-Warning-B45309?style=flat)](https://www.tek.com/en/manual/digital-multimeter/model-daq6510-data-acquisition-and-multimeter-system-quick-start-guide-keithley-daq6510)
 
-## Run on Windows
+Streams DC voltage across an external shunt, displays current in mA, and saves readings to CSV.
 
-From the project directory, use uv with Python 3.12 or later to install the dependencies and start the GUI. The DAQ6510 also needs a VISA backend such as NI-VISA or the Keithley I/O Layer.
+> [!WARNING]
+> Before wiring, follow Keithley's safety precautions for the DAQ6510 and observe the ratings of the installed switching module. [DAQ6510 Quick Start Guide](https://www.tek.com/en/manual/digital-multimeter/model-daq6510-data-acquisition-and-multimeter-system-quick-start-guide-keithley-daq6510)
+
+## Install on Windows
+
+Use Python 3.12 or later and Git with SHA-256 support. Install a VISA backend for the instrument. [Keithley I/O Layer](https://www.tek.com/en/support/software/application/850c10)
+
+If `uv` is missing, install it with WinGet and reopen PowerShell.
 
 ```powershell
+winget install --id=astral-sh.uv -e
+```
+
+```powershell
+git clone https://github.com/justin-marian/daq-keithley.git
+cd daq-keithley
 uv sync
+```
+
+## GUI
+
+```powershell
 uv run python . --ui
 ```
 
-USB auto-detection is the default. To specify a known VISA address, pass `--resource` after `--ui`.
+Select the mapped channel, confirm the shunt resistance, and choose **Start**.
+
+For the standalone GUI, run `uv run python main/SMU_Keithley_DAQ6510.py --ui`.
+
+## CLI
+
+This example records 10 seconds on `CL30` at a requested rate of 100 readings/s.
 
 ```powershell
-uv run python . --ui --resource "TCPIP0::<instrument-ip>::inst0::INSTR"
+uv run python . --cli -ch CL30 -d 10 -s 100 -n 0.1 --no-show
 ```
 
-The single-file version in `main/SMU_Keithley_DAQ6510.py` includes the GUI and CLI. It uses the same Python dependencies and can run from a separate directory.
+For the standalone CLI, run `uv run python main/SMU_Keithley_DAQ6510.py --cli -ch CL30 -d 10 -s 100 -n 0.1 --no-show`.
 
-```powershell
-uv run python main/SMU_Keithley_DAQ6510.py --ui
-uv run python main/SMU_Keithley_DAQ6510.py -ch CL30 -d 10 -s 100 -n 0.1 --no-show
-```
-
-## Acquire a measurement
-
-1. Select the mapped channel and open **Show settings** to review the requested rate, NPLC, physical shunt resistance, and DC voltage range. The line frequency selector drives the idle timing preview. During acquisition, the driver reads the line frequency and aperture from the instrument.
-2. Choose **DurationLoop** for a time limit or **SimpleLoop** for a reading count. With a fixed count, the requested duration is the count divided by the requested sample rate. The measured duration can differ because of the instrument's integration time and overhead.
-3. Use **Start** to acquire to a temporary CSV. Use **Record** before the run to stream directly to a chosen CSV. If you select **Record** during a run started with **Start**, the application saves the entire run to that destination when acquisition ends.
-4. **Pause** freezes the display and statistics while the instrument and CSV writer continue. **Resume** shows the newest readings. **Stop** ends acquisition and lets the streamer save data already in the instrument buffer.
-5. **Export CSV** saves the capture after it ends. **Save PNG** saves the displayed waveform, including its selected time window.
-
-The waveform, nominal current range, and statistics show milliamps. In the waveform, time zero is the newest instrument timestamp. **Visible window** uses readings in the plotted time span. **Full acquisition** uses all valid readings in the capture. Invalid and over-range readings are flagged and excluded from current statistics. The CSV keeps `elapsed_s`, `voltage_V`, and `current_ma` in the instrument's relative time, using `nan` for invalid current.
-
-## Source layout
-
-| File | Responsibility |
+| Option | Accepted values and defaults |
 | --- | --- |
-| `constants.py` | Channel mapping, acquisition defaults and display intervals |
-| `connection.py`, `instrument.py` | VISA lifecycle, instrument configuration and timing helpers |
-| `streamer.py`, `plotting.py` | Buffer draining, CSV output, shared statistics and plotting |
-| `ui/settings.py`, `ui/config.py` | Read the active form controls and validate a typed Pydantic settings model for preview and acquisition |
-| `ui/acquisition.py`, `ui/controller.py` | Run VISA off the Qt thread, publish snapshots and handle recording and controls |
-| `ui/window.py`, `ui/metrics.py`, `ui/waveform.py` | Compose the window, show calculations and draw current samples |
-| `ui/theme.py`, `ui/widgets.py` | Set the console colors and style the native Qt controls |
+| `-ch`, `--channel` | `BUB` or `CL30` (default `CL30`). |
+| `-d`, `--duration` | `0.0000005` to `100000` seconds (default `600`). |
+| `-c`, `--count` | At least one reading. Overrides `--duration`. |
+| `-s`, `--rate` | Positive requested readings per second (default `100`). |
+| `-n`, `--nplc` | Required integration time in power-line cycles. `0.0005`-`15` at 60 Hz or `0.0005`-`12` at 50/400 Hz. |
+| `--bub`, `--cl30` | Override the DAQ channel numbers (defaults `101` and `102`). |
+| `--resource` | Explicit VISA address. By default, the instrument is discovered over USB. |
+| `--no-plot` | Write CSV only. |
+| `--no-show` | Save plot output without opening it. |
+| `--debug` | Enable detailed SCPI and VISA logs. |
+| `-h`, `--help` | Show CLI help. |
 
-Edit the modular files first and keep the corresponding sections of the standalone script in sync.
+The GUI also accepts `--resource`.
 
-Qt validates whether each visible numeric editor contains a usable value. The Pydantic model validates the resulting settings together and freezes them before they reach the worker. The preview can use the DAQ6510's reported line frequency during a run while the worker keeps the original form settings. [Pydantic model documentation](https://docs.pydantic.dev/latest/concepts/models/)
+## Official Keithley documentation
 
-The main window contains a scroll area and one page widget. The outer layout makes the scroll area fill the window. The inner page layout owns the margins and organizes the configuration, waveform, actions, and metrics into a vertical stack. The controller connects those widgets only after the window has created them.
-
-The warm gray console and red accents draw on Keithley's instrument and branding. The oscilloscope uses amber for the waveform. [DAQ6510 Quick Start Guide](https://download.tek.com/manual/DAQ6510-903-01A_QSG.pdf#page=1)
+- [DAQ6510 Quick Start Guide](https://www.tek.com/en/manual/digital-multimeter/model-daq6510-data-acquisition-and-multimeter-system-quick-start-guide-keithley-daq6510)
+- [DAQ6510 User's Manual](https://www.tek.com/en/keithley-switching-and-data-acquisition-systems/keithley-daq6510-manual/model-daq6510-data-8)
+- [DAQ6510 Reference Manual](https://www.tek.com/en/sitewide-content/manuals/m/o/d/model-daq6510-data-acquisition-and-multimeter-system-reference-manual)
