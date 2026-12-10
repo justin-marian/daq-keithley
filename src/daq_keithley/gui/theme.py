@@ -10,7 +10,9 @@ The display just uses a more saturated trace color on light to hold the same vis
 from enum import Enum
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QGuiApplication, QColor, QPalette
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtGui import QColor
+from PySide6.QtGui import QPalette
 
 
 class Theme(Enum):
