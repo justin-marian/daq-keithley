@@ -1,12 +1,44 @@
+
 [project]
 name = "daq-controller"
-version = "0.1.153-alpha"
+version = "0.1.153"
+description = "SCPI [Keithley DAQ6510] current measurement tool with a window oscilloscope view."
+readme = "README.md"
 requires-python = ">=3.12"
-dependencies = [
-    "plotly",
-    "matplotlib",
-    "pydantic>=2,<3",
-    "PySide6-Essentials",
-    "PyVISA",
-    "QtAwesome"
+keywords = ["daq", "direct-current", "keithley", "pyvisa", "real-time-measurement"]
+dependencies = ["matplotlib", "plotly", "pydantic>=2,<3", "PySide6-Essentials", "PyVISA", "QtAwesome"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Scientific/Engineering :: Visualization",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Operating System :: OS Independent"
 ]
+
+[project.urls]
+Repository = "https://github.com/justin-marian/daq-keithley"
+Issues = "https://github.com/justin-marian/daq-keithley/issues"
+Documentation = "https://www.tek.com/en/sitewide-content/manuals/m/o/d/model-daq6510-data-acquisition-and-multimeter-system-reference-manual"
+
+[project.optional-dependencies]
+dev = ["build",  "pytest>=9.2.0", "pytest-cov", "ruff", "twine"]
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+daq_keithley = ["config/*.ini"]
+
+[tool.ruff]
+target-version = "py312"
+src = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
