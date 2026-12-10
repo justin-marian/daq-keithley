@@ -1,6 +1,7 @@
 """Compose and launch the oscilloscope."""
 
 import argparse
+from configparser import Error as ConfigError
 import logging
 import sys
 from pathlib import Path
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import QApplication
 from PySide6.QtWidgets import QFrame
 from PySide6.QtWidgets import QHBoxLayout
 from PySide6.QtWidgets import QLabel
+from PySide6.QtWidgets import QMessageBox
 from PySide6.QtWidgets import QScrollArea
 from PySide6.QtWidgets import QVBoxLayout
 from PySide6.QtWidgets import QWidget
@@ -24,18 +26,20 @@ from PySide6.QtWidgets import QWidget
 from matplotlib import get_data_path
 from qtawesome import icon
 
-from ui.controller import ScopeController
-from ui.metrics import Metrics
-from ui.settings import Settings
+from daq_keithley.constants import CHANNEL_CONFIG_PATH
 
-from ui.widgets import button
-from ui.widgets import label
+from daq_keithley.channels import load_capture_profiles
 
-from ui.theme import KEITHLEY_RED
-from ui.theme import build_palette
-from ui.theme import controls
-
-from ui.waveform import Waveform
+from daq_keithley.gui.widgets import button
+from daq_keithley.gui.widgets import label
+from daq_keithley.gui.theme import KEITHLEY_RED
+from daq_keithley.gui.theme import build_palette
+from daq_keithley.gui.theme import controls
+from daq_keithley.gui.waveform import Waveform
+from daq_keithley.gui.channels import ChannelConfiguration
+from daq_keithley.gui.controller import ScopeController
+from daq_keithley.gui.metrics import Metrics
+from daq_keithley.gui.settings import Settings
 
 
 def configure_appearance(app: QApplication):
@@ -97,7 +101,9 @@ class ScopeWindow(QWidget):
 
         header = self.header()
         content.addLayout(header)
-        self.settings = Settings()
+        config_path = Path(CHANNEL_CONFIG_PATH)
+        profiles = load_capture_profiles(config_path)
+        self.settings = Settings(profiles)
         content.addWidget(self.settings)
 
         graph_heading = QHBoxLayout()
@@ -114,7 +120,7 @@ class ScopeWindow(QWidget):
         actions = self.action_bar()
         content.addLayout(actions)
 
-        self.message = label("Start to connect to the DAQ6510. Record saves an acquisition to CSV.", muted=True)
+        self.message = label("Open Channels to discover and select an input on the DAQ6510.", muted=True)
         self.message.setWordWrap(True)
         content.addWidget(self.message)
 
@@ -123,6 +129,25 @@ class ScopeWindow(QWidget):
         content.addStretch()
         # The controller connects signals to controls only after every control exists.
         self.controller = ScopeController(self, resource)
+        self.channels.clicked.connect(self.configure_channels)
+
+    def configure_channels(self: Self):
+        """Keep instrument configuration separate from the acquisition worker."""
+        if self.controller.active():
+            return
+
+        dialog = ChannelConfiguration(self.controller.resource, self)
+        dialog.exec()
+
+        selected = dialog.selected
+        state = dialog.state
+
+        if selected is not None and state is not None:
+            self.controller.resource = state.resource
+            self.settings.select_channel(selected, state.line_hz)
+            self.message.setText("Capture uses the scope's DC voltage range, NPLC, and local shunt value.")
+
+        dialog.deleteLater()
 
     def header(self: Self) -> QHBoxLayout:
         """
@@ -156,6 +181,9 @@ class ScopeWindow(QWidget):
 
         # Push the status group to the far right.
         heading.addStretch()
+
+        self.channels = button("Channels", "mdi6.cog-outline")
+        heading.addWidget(self.channels)
 
         # Status group: icon and text kept vertically centered on the row.
         self.status_icon = QLabel()
@@ -266,7 +294,13 @@ def launch_ui(argv: list[str] | None = None) -> int:
     # widgets read the palette once at construction and will not repaint on a later change.
     configure_appearance(app)
 
-    window = ScopeWindow(resource)
+    try:
+        window = ScopeWindow(resource)
+    except (OSError, ValueError, ConfigError) as error:
+        message = str(error)
+        logging.error(message)
+        QMessageBox.critical(None, "Channel settings", message)
+        return 2
     window.show()
 
     exit_code = app.exec()
