@@ -17,20 +17,27 @@ from PySide6.QtCore import QThread
 from PySide6.QtCore import QObject
 from PySide6.QtCore import Signal
 
-from connection import open_daq
-from constants import CHANNEL_MAP
-from constants import TIME_WINDOWS_S
+from daq_keithley.constants import TIME_WINDOWS_S
 
-from instrument import sample_interval_s
-from plotting import CurrentStatistics
-from plotting import CurrentSummary
-from streamer import BufferStreamer
+from daq_keithley.channels import resolve_channel
+from daq_keithley.connection import open_daq
+from daq_keithley.instrument import sample_interval_s
+from daq_keithley.streamer import BufferStreamer
 
-from ui.config import AcquisitionSettings
+from daq_keithley.plotting import CurrentStatistics
+from daq_keithley.plotting import CurrentSummary
 
-#* Traces (<RELative, VOLtage>), summary, count, and quality: the 4 values a GUI refresh needs together. 
-#* Ordered positionally because callers unpack it in one go.
-CaptureSnapshot: TypeAlias = tuple[list[tuple[float, float]], CurrentSummary, int, str]
+from daq_keithley.gui.config import AcquisitionSettings
+
+# The waveform, run summary, quality flags, and peaks are published together.
+CaptureSnapshot: TypeAlias = tuple[
+    list[tuple[float, float]],                  # 1. Visible waveform readings as (s, mA).
+    CurrentSummary,                             # 2. Cumulative summary statistics for the full acquisition.
+    int, str,                                   # 3. Total count of received readings, including invalid and out-of-range readings.
+                                                #    Quality warning text describing invalid readings, lost data, gaps, or ordering issues.
+    tuple[tuple[float, float], ...],            # 4. Recent peak markers as (s, mA).
+    int                                         # 5. Cumulative count of detected peaks.
+]
 
 
 class Acquisition(QThread):
@@ -68,6 +75,8 @@ class Acquisition(QThread):
 
         self.samples = 0
         self.quality = ""
+        self.peaks: tuple[tuple[float, float], ...] = ()
+        self.peak_count = 0
         self.failure = ""
 
     def run(self: Self):
@@ -84,16 +93,16 @@ class Acquisition(QThread):
                     return
 
                 settings: AcquisitionSettings = self.settings
-                channel: str = CHANNEL_MAP[settings.channel]
+                channel = resolve_channel(daq, settings.ch_address)
 
-                reading_count: int | None = settings.reading_count
+                samples_count: int | None = settings.samples_count
                 shunt_ohm: float = settings.shunt_ohm
 
                 daq.prepare_acquisition(
                     channel, 
-                    settings.rate_hz, settings.nplc,
-                    settings.duration_s, reading_count,
-                    settings.voltage_range, 
+                    settings.nplc, settings.rate_hz, 
+                    settings.duration_s, samples_count,
+                    settings.voltage_range, settings.autozero, settings.autorange,
                     shunt_ohm
                 )
 
@@ -109,7 +118,8 @@ class Acquisition(QThread):
 
                 streamer = BufferStreamer(
                     daq, self.path, self.stop_event,
-                    reading_count, interval_s, shunt_ohm,  self.collect
+                    samples_count, interval_s, shunt_ohm, 
+                    self.collect
                 )
 
                 # Publish the streamer before signalling connected so a snapshot,
@@ -145,7 +155,7 @@ class Acquisition(QThread):
             return
 
         with self.lock:
-            # Keep the deque ordered. A backward timestamp would break the snapshot cutoff and the popleft trim below.
+            # Keep the deque ordered. A backward timestamp would break the snapshot cutoff and the popleft trim.
             # It is skipped here, but still reaches the CSV via the streamer.
             for point in points:
                 if not self.points or point[0] >= self.points[-1][0]:
@@ -162,15 +172,17 @@ class Acquisition(QThread):
             # Statistics come from the streamer's cumulative counters, not from
             # the trimmed display deque, so trimming above cannot skew them.
             self.statistics = streamer.current_statistics.summary()
+            self.peaks = tuple(streamer.recent_peaks)
+            self.peak_count = streamer.peak_count
             self.samples = streamer.current_statistics.count + streamer.invalid + streamer.overflows
 
             # Only non-zero counters make it into the note, so a clean run shows an empty string rather than a row of zeros.
             flags: tuple[tuple[int, str], ...] = (
-                (streamer.invalid, "invalid"),
-                (streamer.overflows, "over-range"),
-                (streamer.lost, "lost"),
-                (streamer.gaps, "timestamp gaps"),
-                (streamer.order_errors, "out of order")
+                (streamer.invalid,      "invalid"),
+                (streamer.overflows,    "out-of-range"),
+                (streamer.lost,         "lost"),
+                (streamer.gaps,         "timestamp gaps"),
+                (streamer.order_errors, "out-of-order")
             )
             warnings: list[str] = [f"{count:,} {name}" for count, name in flags if count]
             self.quality = " \u00b7 ".join(warnings)
@@ -183,8 +195,8 @@ class Acquisition(QThread):
         No retained points yields an empty trace; non-finite currents are kept so gaps stay visible in the plot.
 
         The remaining values are the full-run current summary, the count of received readings, and the quality note.
-        The count includes invalid and over-range rows but excludes overwritten readings. 
-        All four are read under one lock so the GUI never mixes different buffer updates.
+        The count includes invalid and out-of-range rows but excludes overwritten readings. 
+        Peak markers and the cumulative peak count come from the same buffer update.
         """
         with self.lock:
             points: list[tuple[float, float]] = []
@@ -202,5 +214,7 @@ class Acquisition(QThread):
             statistics = self.statistics
             samples = self.samples
             quality = self.quality
+            peaks = self.peaks
+            peak_count = self.peak_count
 
-        return (points, statistics, samples, quality)
+        return (points, statistics, samples, quality, peaks, peak_count)
