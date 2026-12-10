@@ -14,13 +14,16 @@ from typing import Self
 import pyvisa
 from pyvisa.resources import MessageBasedResource
 
-from constants import BUFFER, BYTES_PER_READING, RANGE_V, SHUNT_OHM, AUTOZERO
-from constants import CHANNEL_MAP
-from constants import DEFAULT_CHANNEL
-from constants import DEFAULT_NPLC
-from constants import MAX_TRIGGER_DELAY_S
-from constants import MIN_NPLC
-from constants import MIN_TRIGGER_DELAY_S
+from daq_keithley.constants import BUFFER
+from daq_keithley.constants import NPLC
+from daq_keithley.constants import MIN_NPLC
+from daq_keithley.constants import RANGE_V
+from daq_keithley.constants import SHUNT_OHM
+from daq_keithley.constants import AUTOZERO
+from daq_keithley.constants import BYTES_PER_READING
+from daq_keithley.constants import IDLE_TRIGGER_STATES
+from daq_keithley.constants import MIN_TRIGGER_DELAY_S
+from daq_keithley.constants import MAX_TRIGGER_DELAY_S
 
 logger = logging.getLogger(__name__)
 
@@ -52,8 +55,10 @@ class SMUKeithleyDAQ6510:
     """
     Own one open instrument session and its active measurement settings.
     Use a single owner for VISA calls. 
+
     Text commands and binary reads share the same session and temporarily use different read-termination rules.
     The line frequency comes from the instrument.
+
     The measurement aperture and buffer capacity are available after their respective setup methods.
     """
 
@@ -69,13 +74,15 @@ class SMUKeithleyDAQ6510:
         except Exception:
             pass
 
-        try:
-            self.inst.clear()
-        except Exception:
-            pass
+        # A configuration session must leave any front-panel activity alone.
+        self.identity = self.query_scpi("*IDN?")
+        identity_fields = self.identity.split(",")
 
-        idn = self.query_scpi("*IDN?")
-        logger.info(f"Connected to: {idn}")
+        model = identity_fields[1].strip().upper() if len(identity_fields) > 1 else ""
+        if model not in ("DAQ6510", "MODEL DAQ6510"):
+            raise RuntimeError(f"Expected a Keithley DAQ6510, got {self.identity}.")
+
+        logger.info(f"Connected to: {self.identity}")
 
         line_frequency_text = self.query_scpi("SYST:LFR?")
         self.line_hz = float(line_frequency_text)
@@ -86,6 +93,7 @@ class SMUKeithleyDAQ6510:
         self.aperture_s = 0.0
         self.capacity = 0
         self.combined_position_query = True
+        self.owns_trigger = False
 
     # ---- LOW-LVL SCPI COMMANDs HELPERs -------------------------------------------------------------
     def write_scpi(self: Self, command: str):
@@ -140,31 +148,26 @@ class SMUKeithleyDAQ6510:
         except Exception as error:
             logger.debug(f"ABOR failed: {error}")
 
-    def reset(self: Self):
-        """Abort any active trigger and wait for the instrument reset to finish."""
-        # Stop anything left running by a previous (possibly crashed) session, then reset.
-        self.abort()
-        self.write_scpi("*RST")
-        self.write_scpi("*CLS")
-
-        # *OPC? returns when the reset has finished; no fixed sleep is needed.
-        self.query_scpi("*OPC?")
+    def require_idle(self: Self):
+        """Refuse configuration or capture while the front panel owns a trigger."""
+        state = self.trigger_state()
+        if state not in IDLE_TRIGGER_STATES:
+            raise RuntimeError(f"The DAQ6510 trigger is {state}. Stop it at the instrument and retry.")
 
     def configure_channel(
-        self: Self,
-        channel: str = CHANNEL_MAP[DEFAULT_CHANNEL],
-        voltage_range: float = RANGE_V,
-        nplc: float = DEFAULT_NPLC,
-        autozero: bool = AUTOZERO,
+        self: Self, channel: str,
+        nplc: float = NPLC,
+        voltage_range: float = RANGE_V, 
+        autorange: bool = False,
+        autozero: bool = AUTOZERO, 
         shunt_ohm: float = SHUNT_OHM
     ):
         """
         Configure one scanner channel for DC voltage across the shunt.
 
-        Validate NPLC against the detected line frequency, then read back the
-        aperture and voltage range the instrument accepted. Leave the selected
-        relay closed for the run. The shunt value converts the reported voltage
-        range to a current range for the setup log.
+        Validate NPLC against the detected line frequency, then read back the aperture and voltage range the instrument accepted. 
+        Leave the selected relay closed for the run.
+        The shunt value converts the reported voltage range to a current range for the setup log.
         """
         max_nplc: float = 15.0 if round(self.line_hz) == 60 else 12.0
         if not MIN_NPLC <= nplc <= max_nplc:
@@ -179,9 +182,19 @@ class SMUKeithleyDAQ6510:
         self.write_scpi("ROUT:OPEN:ALL")
         self.write_scpi(f'SENS:FUNC "VOLT:DC", {ch}')
         self.write_scpi(f"SENS:VOLT:DC:RANG {voltage_range}, {ch}")
+
+        range_mode = "ON" if autorange else "OFF"
+
+        self.write_scpi(f"SENS:VOLT:DC:RANG:AUTO {range_mode}, {ch}")
         self.write_scpi(f"SENS:VOLT:DC:NPLC {nplc}, {ch}")
         self.write_scpi(f"SENS:VOLT:DC:AZER {'ON' if autozero else 'OFF'}, {ch}")
         self.write_scpi(f"SENS:VOLT:DC:DEL:AUTO OFF, {ch}")
+
+        #! Current conversion requires raw volts with no relative offset.
+        #! Disable filtering so each timed DC reading reflects one integration.
+        self.write_scpi(f"SENS:VOLT:DC:UNIT VOLT, {ch}")
+        self.write_scpi(f"SENS:VOLT:DC:REL:STAT OFF, {ch}")
+        self.write_scpi(f"SENS:VOLT:DC:AVER:STAT OFF, {ch}")
 
         self.aperture_s = float(self.query_scpi(f"SENS:VOLT:DC:APER? {ch}"))
         actual_range = float(self.query_scpi(f"SENS:VOLT:DC:RANG? {ch}"))
@@ -273,23 +286,29 @@ class SMUKeithleyDAQ6510:
         return self.capacity
 
     def prepare_acquisition(
-        self: Self,
-        channel: str,
-        rate_hz: float,
-        nplc: float,
-        duration_s: float,
-        count: int | None,
-        voltage_range: float = RANGE_V,
+        self: Self, channel: str,
+        nplc: float, rate_hz: float, 
+        duration_s: float, count: int | None,
+        voltage_range: float = RANGE_V, 
+        autorange: bool = False,
+        autozero: bool = AUTOZERO, 
         shunt_ohm: float = SHUNT_OHM
     ):
-        """Reset and configure a run without starting the trigger.
-
-        A supplied count selects SimpleLoop. Otherwise the duration selects
-        DurationLoop. The buffer may wrap on a long run, so the caller must
-        start draining it while the instrument acquires.
         """
-        self.reset()
-        self.configure_channel(channel, voltage_range, nplc, AUTOZERO, shunt_ohm)
+        Configure a run without resetting saved channel labels or settings on other channels.
+
+        A supplied count selects SimpleLoop. Otherwise the duration selects DurationLoop.
+        The buffer may wrap on a long run, so the caller must start draining it while the instrument acquires.
+        """
+        self.require_idle()
+        self.raise_on_instrument_error("before acquisition")
+        terminals = self.query_scpi("ROUT:TERM?")
+
+        if terminals.upper() != "REAR":
+            raise RuntimeError("Select REAR terminals on the DAQ6510 before capturing a scanner input.")
+
+        self.write_scpi("FORM:DATA ASC")
+        self.configure_channel(channel, voltage_range, nplc, autozero, autorange, shunt_ohm)
         self.check_timing(rate_hz)
         capacity = self.prepare_buffer()
 
@@ -325,6 +344,7 @@ class SMUKeithleyDAQ6510:
         logger.info(f"Trigger model: DurationLoop, {duration_s:g} s, delay {delay_ms:.6f} ms")
 
     def start(self: Self):
+        self.owns_trigger = True
         self.write_scpi("INIT")
 
     def trigger_state(self: Self) -> str:
@@ -415,13 +435,15 @@ class SMUKeithleyDAQ6510:
         return self.parse_block(raw, expected)
 
     def close(self: Self):
-        """Abort the trigger, restore output, and release VISA resources."""
+        """Release VISA resources and restore output only if this session ran a capture."""
         try:
-            self.abort()
-            try:
-                self.write_scpi("FORM:DATA ASC")  # ASCII received
-            except Exception:
-                pass
+            if self.owns_trigger:
+                self.abort()
+            if self.channel:
+                try:
+                    self.write_scpi("FORM:DATA ASC")  # ASCII received
+                except Exception:
+                    pass
         finally:
             try:
                 self.inst.close()
