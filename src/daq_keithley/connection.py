@@ -14,9 +14,12 @@ import pyvisa
 from pyvisa.resources import MessageBasedResource
 from pyvisa.errors import VisaIOError
 
-from constants import CONNECT_ATTEMPTS, CONNECT_RETRY_S, OPEN_TIMEOUT_MS
-from constants import MEASUREMENT_TIMEOUT_MS
-from instrument import SMUKeithleyDAQ6510
+from daq_keithley.constants import CONNECT_ATTEMPTS
+from daq_keithley.constants import CONNECT_RETRY_S
+from daq_keithley.constants import OPEN_TIMEOUT_MS
+from daq_keithley.constants import MEASUREMENT_TIMEOUT_MS
+
+from daq_keithley.instrument import SMUKeithleyDAQ6510
 
 logger = logging.getLogger(__name__)
 
@@ -181,13 +184,13 @@ def open_connection(resource: str | None, timeout_ms: int) -> tuple[pyvisa.Resou
 
 
 @contextmanager
-def open_daq(resource: str | None) -> Iterator[SMUKeithleyDAQ6510]:
+def open_daq(resource: str | None, timeout_ms: int = MEASUREMENT_TIMEOUT_MS) -> Iterator[SMUKeithleyDAQ6510]:
     """
     Yield the driver and release VISA resources on all exits.
     Close the raw instrument and manager directly if driver initialization fails. 
     After initialization, the driver handles abort and cleanup.
     """
-    rm, inst, address = open_connection(resource, timeout_ms=MEASUREMENT_TIMEOUT_MS)
+    rm, inst, address = open_connection(resource, timeout_ms)
     daq: SMUKeithleyDAQ6510 | None = None
 
     try:
