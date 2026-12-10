@@ -1,0 +1,2 @@
+exclude src/daq_keithley/config/chs_config_daq6510.ini
+prune src/daq_keithley/config/notes
