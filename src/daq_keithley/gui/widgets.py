@@ -13,8 +13,8 @@ from PySide6.QtWidgets import QPushButton
 
 from qtawesome import icon
 
-from ui.theme import KEITHLEY_RED
-from ui.theme import controls as theme_controls
+from daq_keithley.gui.theme import KEITHLEY_RED
+from daq_keithley.gui.theme import controls as theme_controls
 
 
 def label(text: str, size: int = 0, bold: bool = False, muted: bool = False) -> QLabel:
