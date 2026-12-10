@@ -5,9 +5,9 @@ Setup and entry points
   Run ``uv sync`` from the project directory with Python 3.12 or later.
   The instrument also needs an available VISA backend such as NI-VISA.
 
-  GUI: ``uv run python . --ui``
-  CLI: ``uv run python . -ch CL30 -d 600 -s 100 -n 0.1``
-  Single file: ``uv run python main/SMU_Keithley_DAQ6510.py --ui``
+  GUI: ``uv run python -m daq_keithley --gui``
+  CLI: ``uv run python -m daq_keithley -ch 101 -d 600 -s 100 -n 0.1``
+  Single file: ``uv run python src/daq_keithley/main/SMU_Keithley_DAQ6510.py --gui``
 
 Acquisition and display
   The DAQ6510 measures DC voltage across a shunt. The software converts that
@@ -35,7 +35,7 @@ Timing (read this if the rate is not what you expect):
 
 Default measurement settings:
   Voltage range : 0.1 V (the DAQ6510 smallest DCV range; 0.01 was silently rounded up to this)
-                  0.1 V on a 0.1 Ohm shunt = 1 A full scale (+20 % over-range)
+                  0.1 V on a 0.1 Ohm shunt = 1 A full scale (+20 % out-of-range)
   Shunt resistor: 0.1 Ohm
   Autozero      : OFF  (autozero doubles the conversion time)
   Auto delay    : OFF
@@ -56,7 +56,7 @@ Connection (VI_ERROR_RSRC_NFOUND):
 
 Output:
   The CSV contains elapsed_s, voltage_V, and current_ma. Elapsed time is the
-  instrument's relative timestamp. Invalid or over-range current is stored
+  instrument's relative timestamp. Invalid or out-of-range current is stored
   as nan. The CLI plot can reduce the displayed point count while retaining
   extrema. The GUI can export the current waveform view directly as a PNG.
 
