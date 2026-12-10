@@ -1,7 +1,7 @@
 
 [project]
 name = "daq-controller"
-version = "0.1.153"
+version = "1.0.0"
 description = "SCPI [Keithley DAQ6510] current measurement tool with a window oscilloscope view."
 readme = "README.md"
 requires-python = ">=3.12"
