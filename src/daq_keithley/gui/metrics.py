@@ -20,17 +20,17 @@ from PySide6.QtWidgets import QPushButton
 from PySide6.QtWidgets import QVBoxLayout
 from PySide6.QtWidgets import QWidget
 
-from instrument import SMUKeithleyDAQ6510
-from instrument import integration_aperture_s
-from instrument import nominal_trigger_delay_s
-from instrument import planned_readings
-from instrument import sample_interval_s
+from daq_keithley.instrument import integration_aperture_s
+from daq_keithley.instrument import nominal_trigger_delay_s
+from daq_keithley.instrument import planned_readings
+from daq_keithley.instrument import sample_interval_s
+from daq_keithley.instrument import SMUKeithleyDAQ6510
 
-from plotting import CurrentSummary
+from daq_keithley.plotting import CurrentSummary
 
-from ui.config import AcquisitionSettings
-from ui.widgets import label
-from ui.widgets import panel
+from daq_keithley.gui.widgets import label
+from daq_keithley.gui.widgets import panel
+from daq_keithley.gui.config import AcquisitionSettings
 
 
 class Formula:
@@ -68,7 +68,7 @@ def nominal_values(settings: AcquisitionSettings, actual_line_hz: float | None =
 
     current_ma = SMUKeithleyDAQ6510.voltage_to_current_ma(settings.voltage_range, settings.shunt_ohm)
 
-    count = settings.reading_count
+    count = settings.samples_count
     if count is None:
         count = planned_readings(settings.duration_s, settings.rate_hz)
 
@@ -209,7 +209,7 @@ class Metrics(QWidget):
         self.maximum = metric(grid, 0, 3, "Maximum", Formula.MAXIMUM)
         content.addLayout(grid)
 
-        self.note = label("No data received. Invalid and over-range readings are excluded.", muted=True)
+        self.note = label("No data received. Invalid and out-of-range readings are excluded.", muted=True)
         self.note.setWordWrap(True)
 
         content.addWidget(self.note)
