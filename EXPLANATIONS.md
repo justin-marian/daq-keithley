@@ -21,7 +21,7 @@ Nothing downstream hard-codes a range, a timeout, or a channel, so tuning a capt
 - Poll sleep controls the pause between polls; the streamer only sleeps when it has drained everything available, so a burst of new readings is copied without pausing between them.
 - Start grace exists because the instrument refreshes its trigger state about every 100 ms, so an IDLE seen right after INIT is stale; 0.5 s gives five refresh intervals of margin before that state is trusted.
 - Progress cadence sets the log rate: long enough not to flood the console, short enough to notice a stalled run.
-- The overflow level is the DAQ6510's over-range marker; any voltage at or beyond it (the instrument emits 9.9e37) is stored as NaN rather than converted, so a range overrun stays visible in the CSV instead of silently producing a bogus current.
+- The overflow level is the DAQ6510's out-of-range marker; any voltage at or beyond it (the instrument emits 9.9e37) is stored as NaN rather than converted, so a range overrun stays visible in the CSV instead of silently producing a bogus current.
 
 ## Connection
 
