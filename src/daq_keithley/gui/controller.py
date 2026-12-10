@@ -19,24 +19,21 @@ from PySide6.QtCore import QObject
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QFileDialog
 
-from constants import CHANNEL_MAP
-from constants import DISPLAY_REFRESH_MS
-from constants import RANGE_V
-from constants import SHUNT_OHM
+from daq_keithley.constants import DISPLAY_REFRESH_MS
+from daq_keithley.constants import RANGE_V
+from daq_keithley.constants import SHUNT_OHM
 
-from instrument import SMUKeithleyDAQ6510
-from plotting import CurrentStatistics
-from plotting import CurrentSummary
+from daq_keithley.instrument import SMUKeithleyDAQ6510
+from daq_keithley.plotting import CurrentStatistics
+from daq_keithley.plotting import CurrentSummary
 
-from ui.acquisition import Acquisition
-from ui.acquisition import CaptureSnapshot
-from ui.config import AcquisitionSettings
-
-from ui.theme import KEITHLEY_RED
-from ui.theme import controls
-
+from daq_keithley.gui.theme import KEITHLEY_RED
+from daq_keithley.gui.theme import controls
+from daq_keithley.gui.acquisition import Acquisition
+from daq_keithley.gui.acquisition import CaptureSnapshot
+from daq_keithley.gui.config import AcquisitionSettings
 if TYPE_CHECKING:
-    from ui.window import ScopeWindow
+    from daq_keithley.gui.window import ScopeWindow
 
 
 def copy_capture(source: Path, target: Path):
@@ -127,12 +124,16 @@ class ScopeController(QObject):
         line_hz: float | None = self.actual_line_hz if self.active() else None
         self.view.metrics.show_nominal(self.configuration, line_hz)
 
-        channel = self.view.settings.channel_name()
+        settings = self.configuration
         if self.capture and self.capture.samples:
-            channel = self.capture.settings.channel
+            settings = self.capture.settings
 
-        channel_address: str = CHANNEL_MAP[channel]
-        channel_text = f"{channel} \u00b7 CH{channel_address}"
+        channel_text = ""
+        if settings is not None:
+            channel_text = f"CH{settings.ch_address}"
+            if settings.channel_label:
+                channel_text = f"{settings.channel_label} · {channel_text}"
+
         self.view.channel.setText(channel_text)
 
         self.render()
@@ -170,6 +171,8 @@ class ScopeController(QObject):
         self.view.record.setText(record_text)
         self.view.csv.setEnabled(can_export)
         self.view.png.setEnabled(can_save_png)
+
+        self.view.channels.setEnabled(not active)
         self.view.settings.lock_acquisition_fields(active)
 
     def start(self: Self):
@@ -218,6 +221,7 @@ class ScopeController(QObject):
 
         self.actual_line_hz = line_hz
         self.view.set_status("Acquiring", "mdi6.lan-connect", resource, color=controls()["active"])
+
         message = f"Instrument line frequency {line_hz:g} Hz. Pause freezes the display. Stop ends acquisition."
         self.view.message.setText(message)
         self.update_settings()
@@ -255,6 +259,8 @@ class ScopeController(QObject):
         full: CurrentSummary
         samples: int
         quality: str
+        peaks: tuple[tuple[float, float], ...] = ()
+        peak_count = 0
 
         if capture is not None:
             # Pause holds the last refresh while the worker keeps writing the CSV.
@@ -262,7 +268,7 @@ class ScopeController(QObject):
             if snapshot is None or not self.paused:
                 snapshot = capture.snapshot(window_s)
                 self.cached_display = snapshot
-            points, full, samples, quality = snapshot
+            points, full, samples, quality, peaks, peak_count = snapshot
         else:
             points = []
             statistics = CurrentStatistics()
@@ -273,6 +279,7 @@ class ScopeController(QObject):
         settings: AcquisitionSettings | None = self.configuration
         if samples and capture is not None:
             settings = capture.settings
+
         voltage: float = RANGE_V
         shunt: float = SHUNT_OHM
         if settings is not None:
@@ -282,7 +289,7 @@ class ScopeController(QObject):
         full_scale_ma = SMUKeithleyDAQ6510.voltage_to_current_ma(voltage, shunt)
         draw: tuple[int, int, float] = (samples, window_s, full_scale_ma)
         if draw != self.last_draw:
-            self.view.waveform.update_trace(points, window_s, full_scale_ma)
+            self.view.waveform.update_trace(points, window_s, full_scale_ma, peaks, peak_count)
             self.last_draw = draw
 
         values: CurrentSummary
@@ -291,6 +298,7 @@ class ScopeController(QObject):
             values = CurrentStatistics.from_currents(currents)
         else:
             values = full
+
         self.view.metrics.show_current(values)
 
         if samples:
@@ -298,16 +306,15 @@ class ScopeController(QObject):
             if quality:
                 note = f"{note} \u00b7 {quality}"
         else:
-            note = "No data received. Invalid and over-range readings are excluded."
+            note = "No data received. Invalid and out-of-range readings are excluded."
         self.view.metrics.note.setText(note)
         self.update_controls()
 
     def finished(self: Self):
-        """Finish recording and expose the captured data after the worker exits.
-
-        Use the final snapshot even when the display was paused. Save any
-        requested recording once the source CSV is closed, restore the form,
-        and finish a window close that was deferred during acquisition.
+        """
+        Finish recording and expose the captured data after the worker exits.
+        Use the final snapshot even when the display was paused. 
+        Save any requested recording once the source CSV is closed, restore the form, and finish a window close that was deferred during acquisition.
         """
         self.running = False
         self.timer.stop()
@@ -325,6 +332,7 @@ class ScopeController(QObject):
             detail: str = capture.failure
             lines = detail.splitlines()
             summary: str = lines[0]
+
             self.view.set_status("Disconnected", "mdi6.lan-disconnect", detail, color=KEITHLEY_RED)
             self.view.message.setText(summary)
             self.view.message.setToolTip(detail)
@@ -332,6 +340,7 @@ class ScopeController(QObject):
             stopped = capture.stop_event.is_set()
             status: str = "Stopped" if stopped else "Complete"
             message: str = "Acquisition stopped." if stopped else "Acquisition complete."
+
             self.view.set_status(status, "mdi6.check-circle-outline", color=controls()["active"])
             self.view.message.setText(message)
 
@@ -339,10 +348,12 @@ class ScopeController(QObject):
             if capture.path == self.recording:
                 message = f"Saved {self.recording.name}"
                 destination_text = str(self.recording)
+
                 self.view.message.setText(message)
                 self.view.message.setToolTip(destination_text)
             else:
                 self.save_csv(self.recording)
+
         self.recording = None
         self.update_settings()
         if self.closing:
@@ -352,9 +363,8 @@ class ScopeController(QObject):
         """Suggest a capture filename from its channel and the current time."""
         now = datetime.now()
         timestamp = now.strftime("%Y%m%d_%H%M%S")
-        channel_address: str = CHANNEL_MAP[channel]
+        filename = f"daq_measure_CH{channel}_{timestamp}.{suffix}"
 
-        filename = f"daq_measure_{channel}_CH{channel_address}_{timestamp}.{suffix}"
         file_type = suffix.upper()
         file_filter = f"{file_type} (*.{suffix})"
 
@@ -375,18 +385,19 @@ class ScopeController(QObject):
     def record(self: Self):
         """Select a permanent CSV destination for a new or ongoing run.
 
-        A new recording goes directly to the selected file. An ongoing run
-        keeps its open CSV and exports it when the worker finishes, so the
-        recording includes readings captured before Record was clicked.
+        A new recording goes directly to the selected file.
+        An ongoing run keeps its open CSV and exports it when the worker finishes:
+            * the recording includes readings captured before Record was clicked.
         """
         capture: Acquisition | None = self.capture
+
         was_active = self.active()
         if was_active and capture is not None:
-            channel: str = capture.settings.channel
+            channel: str = capture.settings.ch_address
         else:
-            channel = self.view.settings.channel_name()
-        destination = self.choose_path("Record acquisition to CSV", "csv", channel)
+            channel = self.view.settings.channel_address()
 
+        destination = self.choose_path("Record acquisition to CSV", "csv", channel)
         if destination is None:
             return
 
@@ -408,15 +419,19 @@ class ScopeController(QObject):
         capture: Acquisition | None = self.capture
         if capture is None:
             return
+
         try:
             source = capture.path.resolve()
             target = destination.resolve()
             if source != target:
                 copy_capture(source, target)
+
             message = f"Saved {destination.name}"
             destination_text = str(destination)
+
             self.view.message.setText(message)
             self.view.message.setToolTip(destination_text)
+
         except OSError as error:
             message = f"Could not save CSV. {error}"
             self.view.message.setText(message)
@@ -427,7 +442,7 @@ class ScopeController(QObject):
         if capture is None:
             return
 
-        channel: str = capture.settings.channel
+        channel: str = capture.settings.ch_address
         destination = self.choose_path("Export acquisition CSV", "csv", channel)
         if destination is not None:
             self.save_csv(destination)
@@ -438,7 +453,7 @@ class ScopeController(QObject):
         if capture is None:
             return
 
-        channel: str = capture.settings.channel
+        channel: str = capture.settings.ch_address
         destination = self.choose_path("Save waveform image", "png", channel)
         if destination is not None:
             try:
