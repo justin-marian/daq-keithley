@@ -33,5 +33,11 @@ daq_measure_*.csv
 daq_measure_*.png
 daq_measure_*.html
 
+# UI screenshots showing how the app looks (daq-*.png)
+# Channel configuration notes and usage details for human reference (notes/*.md)
+daq-*.png
+# Human-readable channel usage and configuration notes (reminding for what was configured)
+./src/daq_keithley/config/notes/*.md
+
 *.log
 pip-log.txt
