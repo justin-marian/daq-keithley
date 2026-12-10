@@ -4,9 +4,9 @@ Setup and entry points
   Run ``uv sync`` from the project directory with Python 3.12 or later.
   The instrument also needs an available VISA backend such as NI-VISA.
 
-  GUI: ``uv run python . --ui``
-  CLI: ``uv run python . -ch CL30 -d 600 -s 100 -n 0.1``
-  Single file: ``uv run python main/SMU_Keithley_DAQ6510.py --ui``
+  GUI: ``uv run python -m daq_keithley --gui``
+  CLI: ``uv run python -m daq_keithley -ch 102 -d 600 -s 100 -n 0.1``
+  Single file: ``uv run python src/daq_keithley/main/SMU_Keithley_DAQ6510.py --gui``
 
 Acquisition and display
   The DAQ6510 measures DC voltage across a shunt. The software converts that
@@ -34,7 +34,7 @@ Timing (read this if the rate is not what you expect):
 
 Default measurement settings:
   Voltage range : 0.1 V (the DAQ6510 smallest DCV range; 0.01 was silently rounded up to this)
-                  0.1 V on a 0.1 Ohm shunt = 1 A full scale (+20 % over-range)
+                  0.1 V on a 0.1 Ohm shunt = 1 A full scale (+20 % out-of-range)
   Shunt resistor: 0.1 Ohm
   Autozero      : OFF  (autozero doubles the conversion time)
   Auto delay    : OFF
@@ -55,7 +55,7 @@ Connection (VI_ERROR_RSRC_NFOUND):
 
 Output:
   The CSV contains elapsed_s, voltage_V, and current_ma. Elapsed time is the
-  instrument's relative timestamp. Invalid or over-range current is stored
+  instrument's relative timestamp. Invalid or out-of-range current is stored
   as nan. The CLI plot can reduce the displayed point count while retaining
   extrema. The GUI can export the current waveform view directly as a PNG.
 
@@ -96,24 +96,51 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import NamedTuple
 import threading
+from collections import deque
 from collections.abc import Callable
 from typing import ClassVar
 from typing import Protocol
 from typing import TextIO
+import re
+from configparser import ConfigParser
+from configparser import Error as ConfigError
+from dataclasses import fields
+from dataclasses import replace
+from typing import Annotated
+from pydantic import ConfigDict
+from pydantic import Field
+from pydantic import ValidationInfo
+from pydantic import field_validator
+from pydantic import with_config
+from pydantic.dataclasses import dataclass
 import argparse
 from datetime import datetime
 from typing import NoReturn
-from typing import TypeAlias
-
-
-logger = logging.getLogger(__name__)
 
 
 # --------------------------------------------------------------------------------------
-# Shared constants
+# Constants
 # --------------------------------------------------------------------------------------
 #######################################################################################
-CHANNEL_MAP = {"BUB": "101", "CL30": "102"}  #  "NAD": "103"  (slot index, unitless)
+SCANNER_SLOTS: tuple[int, ...] = (1, 2)
+SCANNER_SLOT_WIDTH = 100
+#######################################################################################
+CONFIG_TIMEOUT_MS = 5_000  # ms
+SCRIPT_DIRECTORY = Path(__file__).resolve().parent
+PACKAGE_DIRECTORY = SCRIPT_DIRECTORY.parent if SCRIPT_DIRECTORY.name == "main" else SCRIPT_DIRECTORY
+CHANNEL_CONFIG_PATH = PACKAGE_DIRECTORY / "config" / "chs_config_daq6510.ini"
+MAX_CHANNEL_LABEL_LENGTH = 19
+#######################################################################################
+IDLE_TRIGGER_STATES: tuple[str, ...] = ("IDLE", "EMPTY", "ABORTED", "FAILED")
+VOLTAGE_FUNCTIONS: tuple[str, ...] = ("VOLT:DC", "VOLT:AC", "RES", "FRES", "TEMP")
+CURRENT_FUNCTIONS: tuple[str, ...] = ("CURR:DC", "CURR:AC")
+AC_FUNCTIONS: tuple[str, ...] = ("VOLT:AC", "CURR:AC")
+#######################################################################################
+TEMPERATURE_SENSORS: tuple[str, ...] = ("TC", "RTD", "TRTD", "FRTD", "THER")
+THERMOCOUPLE_TYPES: tuple[str, ...] = ("B", "E", "J", "K", "N", "R", "S", "T")
+#######################################################################################
+MAX_SCAN_COUNT = 100_000_000
+NO_SCANNER_CARD_ERROR = 1151
 #######################################################################################
 RANGE_V   = 0.1    # V
 SHUNT_OHM = 0.1    # ohm
@@ -135,17 +162,15 @@ CONNECT_RETRY_S        = 2.0     # s
 OPEN_TIMEOUT_MS        = 5_000   # ms
 MEASUREMENT_TIMEOUT_MS = 30_000  # ms
 #######################################################################################
-DEFAULT_CHANNEL = "CL30"  # channel label, no unit
+DURATION_S = 600  # s
+RATE_HZ    = 100  # Hz (readings/s)
 #######################################################################################
-DEFAULT_DURATION_S = 600  # s
-DEFAULT_RATE_HZ    = 100  # Hz (readings/s)
-#######################################################################################
-DEFAULT_NPLC    = 0.1    # PLC (power line cycles, unitless ratio)
-DEFAULT_COUNT   = 1_000  # readings
-DEFAULT_LINE_HZ = 50     # Hz
+NPLC    = 0.1    # PLC (power line cycles, unitless ratio)
+COUNT   = 1_000  # readings
+LINE_HZ = 50     # Hz
 #######################################################################################
 LINE_FREQUENCIES_HZ: tuple[int, ...] = (50, 60, 400)                        # Hz
-VOLTAGE_RANGES_V: tuple[float, ...] = (RANGE_V, 1.0, 10.0, 100.0, 1_000.0)  # V
+VOLTAGE_RANGES_V: tuple[float, ...] = (0.1, 1.0, 10.0, 100.0, 1_000.0)      # V
 #######################################################################################
 MIN_DURATION_S = 500e-9     # s
 MAX_DURATION_S = 100_000.0  # s
@@ -157,7 +182,7 @@ MIN_TRIGGER_DELAY_S = 167e-9    # s
 MAX_TRIGGER_DELAY_S = 10_000.0  # s
 #######################################################################################
 TIME_WINDOWS_S: tuple[int, ...] = (1, 2, 5, 10, 30, 60)  # s
-DEFAULT_TIME_WINDOW_S = 5                                # s
+TIME_WINDOW_S = 5                                        # s
 DISPLAY_REFRESH_MS = 200                                 # ms
 #######################################################################################
 
@@ -165,6 +190,14 @@ DISPLAY_REFRESH_MS = 200                                 # ms
 # --------------------------------------------------------------------------------------
 # Instrument
 # --------------------------------------------------------------------------------------
+# Configure the measurement unit over VISA and decode its binary readings.
+# The driver sets up the measurement channel, circular buffer, and trigger model.
+# It exposes raw voltage and elapsed-time pairs to the streamer:
+#     * owns CSV output and the logic for following the buffer write position.
+
+logger = logging.getLogger(__name__)
+
+
 def sample_interval_s(rate_hz: float) -> float:
     """Convert requested sample rate to seconds between readings."""
     return 1.0 / rate_hz
@@ -192,8 +225,10 @@ class SMUKeithleyDAQ6510:
     """
     Own one open instrument session and its active measurement settings.
     Use a single owner for VISA calls. 
+
     Text commands and binary reads share the same session and temporarily use different read-termination rules.
     The line frequency comes from the instrument.
+
     The measurement aperture and buffer capacity are available after their respective setup methods.
     """
 
@@ -209,13 +244,15 @@ class SMUKeithleyDAQ6510:
         except Exception:
             pass
 
-        try:
-            self.inst.clear()
-        except Exception:
-            pass
+        # A configuration session must leave any front-panel activity alone.
+        self.identity = self.query_scpi("*IDN?")
+        identity_fields = self.identity.split(",")
 
-        idn = self.query_scpi("*IDN?")
-        logger.info(f"Connected to: {idn}")
+        model = identity_fields[1].strip().upper() if len(identity_fields) > 1 else ""
+        if model not in ("DAQ6510", "MODEL DAQ6510"):
+            raise RuntimeError(f"Expected a Keithley DAQ6510, got {self.identity}.")
+
+        logger.info(f"Connected to: {self.identity}")
 
         line_frequency_text = self.query_scpi("SYST:LFR?")
         self.line_hz = float(line_frequency_text)
@@ -226,6 +263,7 @@ class SMUKeithleyDAQ6510:
         self.aperture_s = 0.0
         self.capacity = 0
         self.combined_position_query = True
+        self.owns_trigger = False
 
     # ---- LOW-LVL SCPI COMMANDs HELPERs -------------------------------------------------------------
     def write_scpi(self: Self, command: str):
@@ -280,31 +318,26 @@ class SMUKeithleyDAQ6510:
         except Exception as error:
             logger.debug(f"ABOR failed: {error}")
 
-    def reset(self: Self):
-        """Abort any active trigger and wait for the instrument reset to finish."""
-        # Stop anything left running by a previous (possibly crashed) session, then reset.
-        self.abort()
-        self.write_scpi("*RST")
-        self.write_scpi("*CLS")
-
-        # *OPC? returns when the reset has finished; no fixed sleep is needed.
-        self.query_scpi("*OPC?")
+    def require_idle(self: Self):
+        """Refuse configuration or capture while the front panel owns a trigger."""
+        state = self.trigger_state()
+        if state not in IDLE_TRIGGER_STATES:
+            raise RuntimeError(f"The DAQ6510 trigger is {state}. Stop it at the instrument and retry.")
 
     def configure_channel(
-        self: Self,
-        channel: str = CHANNEL_MAP[DEFAULT_CHANNEL],
+        self: Self, channel: str,
+        nplc: float = NPLC,
         voltage_range: float = RANGE_V,
-        nplc: float = DEFAULT_NPLC,
+        autorange: bool = False,
         autozero: bool = AUTOZERO,
         shunt_ohm: float = SHUNT_OHM
     ):
         """
         Configure one scanner channel for DC voltage across the shunt.
 
-        Validate NPLC against the detected line frequency, then read back the
-        aperture and voltage range the instrument accepted. Leave the selected
-        relay closed for the run. The shunt value converts the reported voltage
-        range to a current range for the setup log.
+        Validate NPLC against the detected line frequency, then read back the aperture and voltage range the instrument accepted.
+        Leave the selected relay closed for the run.
+        The shunt value converts the reported voltage range to a current range for the setup log.
         """
         max_nplc: float = 15.0 if round(self.line_hz) == 60 else 12.0
         if not MIN_NPLC <= nplc <= max_nplc:
@@ -319,9 +352,19 @@ class SMUKeithleyDAQ6510:
         self.write_scpi("ROUT:OPEN:ALL")
         self.write_scpi(f'SENS:FUNC "VOLT:DC", {ch}')
         self.write_scpi(f"SENS:VOLT:DC:RANG {voltage_range}, {ch}")
+
+        range_mode = "ON" if autorange else "OFF"
+
+        self.write_scpi(f"SENS:VOLT:DC:RANG:AUTO {range_mode}, {ch}")
         self.write_scpi(f"SENS:VOLT:DC:NPLC {nplc}, {ch}")
         self.write_scpi(f"SENS:VOLT:DC:AZER {'ON' if autozero else 'OFF'}, {ch}")
         self.write_scpi(f"SENS:VOLT:DC:DEL:AUTO OFF, {ch}")
+
+        #! Current conversion requires raw volts with no relative offset.
+        #! Disable filtering so each timed DC reading reflects one integration.
+        self.write_scpi(f"SENS:VOLT:DC:UNIT VOLT, {ch}")
+        self.write_scpi(f"SENS:VOLT:DC:REL:STAT OFF, {ch}")
+        self.write_scpi(f"SENS:VOLT:DC:AVER:STAT OFF, {ch}")
 
         self.aperture_s = float(self.query_scpi(f"SENS:VOLT:DC:APER? {ch}"))
         actual_range = float(self.query_scpi(f"SENS:VOLT:DC:RANG? {ch}"))
@@ -413,23 +456,29 @@ class SMUKeithleyDAQ6510:
         return self.capacity
 
     def prepare_acquisition(
-        self: Self,
-        channel: str,
-        rate_hz: float,
-        nplc: float,
-        duration_s: float,
-        count: int | None,
+        self: Self, channel: str,
+        nplc: float, rate_hz: float,
+        duration_s: float, count: int | None,
         voltage_range: float = RANGE_V,
+        autorange: bool = False,
+        autozero: bool = AUTOZERO,
         shunt_ohm: float = SHUNT_OHM
     ):
-        """Reset and configure a run without starting the trigger.
-
-        A supplied count selects SimpleLoop. Otherwise the duration selects
-        DurationLoop. The buffer may wrap on a long run, so the caller must
-        start draining it while the instrument acquires.
         """
-        self.reset()
-        self.configure_channel(channel, voltage_range, nplc, AUTOZERO, shunt_ohm)
+        Configure a run without resetting saved channel labels or settings on other channels.
+
+        A supplied count selects SimpleLoop. Otherwise the duration selects DurationLoop.
+        The buffer may wrap on a long run, so the caller must start draining it while the instrument acquires.
+        """
+        self.require_idle()
+        self.raise_on_instrument_error("before acquisition")
+        terminals = self.query_scpi("ROUT:TERM?")
+
+        if terminals.upper() != "REAR":
+            raise RuntimeError("Select REAR terminals on the DAQ6510 before capturing a scanner input.")
+
+        self.write_scpi("FORM:DATA ASC")
+        self.configure_channel(channel, voltage_range, nplc, autozero, autorange, shunt_ohm)
         self.check_timing(rate_hz)
         capacity = self.prepare_buffer()
 
@@ -465,6 +514,7 @@ class SMUKeithleyDAQ6510:
         logger.info(f"Trigger model: DurationLoop, {duration_s:g} s, delay {delay_ms:.6f} ms")
 
     def start(self: Self):
+        self.owns_trigger = True
         self.write_scpi("INIT")
 
     def trigger_state(self: Self) -> str:
@@ -555,13 +605,15 @@ class SMUKeithleyDAQ6510:
         return self.parse_block(raw, expected)
 
     def close(self: Self):
-        """Abort the trigger, restore output, and release VISA resources."""
+        """Release VISA resources and restore output only if this session ran a capture."""
         try:
-            self.abort()
-            try:
-                self.write_scpi("FORM:DATA ASC")  # ASCII received
-            except Exception:
-                pass
+            if self.owns_trigger:
+                self.abort()
+            if self.channel:
+                try:
+                    self.write_scpi("FORM:DATA ASC")  # ASCII received
+                except Exception:
+                    pass
         finally:
             try:
                 self.inst.close()
@@ -575,6 +627,13 @@ class SMUKeithleyDAQ6510:
 # --------------------------------------------------------------------------------------
 # Connection
 # --------------------------------------------------------------------------------------
+# VISA discovery and the session that opens the DAQ6510.
+# Owns the connection lifecycle:
+#    * probing backends, choosing a resource, and opening a bounded session with the timeouts the rest of the app relies on.
+
+logger = logging.getLogger(__name__)
+
+
 # VISA status codes we expect to see on the discovery and measurement path.
 # Keyed by abbreviation so the table stays readable and version-independent.
 VISA_ERROR_HINTS: dict[str, str] = {
@@ -735,13 +794,13 @@ def open_connection(resource: str | None, timeout_ms: int) -> tuple[pyvisa.Resou
 
 
 @contextmanager
-def open_daq(resource: str | None) -> Iterator[SMUKeithleyDAQ6510]:
+def open_daq(resource: str | None, timeout_ms: int = MEASUREMENT_TIMEOUT_MS) -> Iterator[SMUKeithleyDAQ6510]:
     """
     Yield the driver and release VISA resources on all exits.
     Close the raw instrument and manager directly if driver initialization fails. 
     After initialization, the driver handles abort and cleanup.
     """
-    rm, inst, address = open_connection(resource, timeout_ms=MEASUREMENT_TIMEOUT_MS)
+    rm, inst, address = open_connection(resource, timeout_ms)
     daq: SMUKeithleyDAQ6510 | None = None
 
     try:
@@ -776,8 +835,17 @@ def format_connection_help(resource: str | None, seen: list[str], notes: list[st
 
 
 # --------------------------------------------------------------------------------------
-# Plot
+# Plotting
 # --------------------------------------------------------------------------------------
+# Current statistics and plots for streamed readings and saved captures.
+# Both paths share 1 summary, so a live trace and a rendered CSV agree on min/max/average.
+#
+# Every valid reading reaches the plot, so the rendered trace shows the capture exactly as recorded.
+# The summary is computed from the same readings that are plotted, so the numbers beside the plot and the drawn line always describe the same set.
+
+logger = logging.getLogger(__name__)
+
+
 class CurrentSummary(NamedTuple):
     """Latest current, minimum, arithmetic mean, and maximum in milliamps."""
 
@@ -786,6 +854,21 @@ class CurrentSummary(NamedTuple):
     average: float
     maximum: float
 
+
+# Bridge the instrument streamer thread to the Qt display thread.
+#     * 1. A worker thread owns the VISA session and drives the capture.
+#     * 2. The GUI thread only ever reads copies of the visible waveform plus
+#     *    a summary of the full acquisition, so it never blocks on the instrument.
+from typing import TypeAlias  # noqa: E402
+# The waveform, run summary, quality flags, and peaks are published together.
+CaptureSnapshot: TypeAlias = tuple[
+    list[tuple[float, float]],                  # 1. Visible waveform readings as (s, mA).
+    CurrentSummary,                             # 2. Cumulative summary statistics for the full acquisition.
+    int, str,                                   # 3. Total count of received readings, including invalid and out-of-range readings.
+                                                #    Quality warning text describing invalid readings, lost data, gaps, or ordering issues.
+    tuple[tuple[float, float], ...],            # 4. Recent peak markers as (s, mA).
+    int                                         # 5. Cumulative count of detected peaks.
+]
 
 class CurrentStatistics:
     """
@@ -842,7 +925,11 @@ def plot_current(csv_file: Path, channel: str, show: bool):
 
     elapsed_s: list[float] = []
     current_ma: list[float] = []
+
     statistics = CurrentStatistics()
+
+    peak_s: list[float] = []
+    peak_ma: list[float] = []
 
     with open(csv_file, "r", encoding="utf-8") as file:
         for row in csv.DictReader(file):
@@ -850,7 +937,13 @@ def plot_current(csv_file: Path, channel: str, show: bool):
             if not math.isfinite(current):
                 continue
 
-            elapsed_s.append(float(row["elapsed_s"]))
+            elapsed = float(row["elapsed_s"])
+            elapsed_s.append(elapsed)
+
+            if row.get("peak_current_ma", "").startswith("*"):
+                peak_s.append(elapsed)
+                peak_ma.append(current)
+
             current_ma.append(current)
             statistics.add(current)
 
@@ -874,9 +967,14 @@ def plot_current(csv_file: Path, channel: str, show: bool):
         hovertemplate="t = %{x:.3f} s<br>I = %{y:.6f} mA<extra></extra>"
     ))
 
+    figure.add_trace(go.Scattergl(
+        x=peak_s, y=peak_ma, mode="markers", name="Peak current",
+        marker=dict(color="#c62828", size=5, symbol="circle")
+    ))
+
     figure.update_layout(
         title=channel,
-        xaxis_title="DAQ6510 relative time [s]", yaxis_title="Current [mA]",
+        xaxis_title=f"DAQ6510 relative time [s] · Peaks: {len(peak_s):,}", yaxis_title="Current [mA]",
         hovermode="x unified", template="plotly_white",
         showlegend=False, margin=dict(l=70, r=20, t=50, b=50),
         annotations=[dict(
@@ -911,8 +1009,17 @@ def plot_current(csv_file: Path, channel: str, show: bool):
 
 
 # --------------------------------------------------------------------------------------
-# Streaming
+# Streamer
 # --------------------------------------------------------------------------------------
+# Stream the DAQ6510 circular buffer into a CSV while the trigger model runs.
+# The instrument supplies both the readings and their relative timestamps:
+#     * 1. Tracking which buffer slots have already been drained:
+#     *    converts shunt voltage into milliamps, and surfaces data loss or invalid readings as they occur.
+#     * 2. Everything is driven from a background thread, so the caller can keep a UI responsive while a long capture is in progress.
+
+logger = logging.getLogger(__name__)
+
+
 class CsvRowsWriter(Protocol):
     """The CSV writer operation used when a buffer block is ready."""
 
@@ -983,6 +1090,14 @@ class BufferStreamer(threading.Thread):
 
         # Running statistics, kept here so the report does not need to re-read the CSV.
         self.current_statistics = CurrentStatistics()
+
+        # A peak needs a following sample. Hold one CSV row across drains so
+        # a peak at the boundary between instrument blocks is still marked.
+        self.pending_row: tuple[str, str, str] | None = None
+        self.previous_point = (math.nan, math.nan)
+        self.pending_point = (math.nan, math.nan)
+        self.peak_count = 0
+        self.recent_peaks: deque[tuple[float, float]] = deque()
         self.first_t: float | None = None
         self.last_t: float | None = None
         self.dt_min: float = math.inf
@@ -1008,7 +1123,7 @@ class BufferStreamer(threading.Thread):
         """
         with open(self.csv_file, "w", newline="", encoding="utf-8") as file:
             writer = csv.writer(file)
-            writer.writerow(["elapsed_s", "voltage_V", "current_ma"])
+            writer.writerow(["elapsed_s", "voltage_V", "current_ma", "peak_current_ma"])
 
             self.daq.start()
             started = time.perf_counter()
@@ -1017,54 +1132,59 @@ class BufferStreamer(threading.Thread):
             abort_sent = False
             last_progress: float = started
 
-            while True:
-                # A stop request aborts the trigger exactly once.
-                if self.stop_event.is_set() and not abort_sent:
-                    message = "Stopping: aborting the trigger model and saving what was measured..."
-                    logger.info(message)
-                    self.daq.abort()
-                    abort_sent = True
-                    self.aborted = True
+            try:
+                while True:
+                    # A stop request aborts the trigger exactly once.
+                    if self.stop_event.is_set() and not abort_sent:
+                        message = "Stopping: aborting the trigger model and saving what was measured..."
+                        logger.info(message)
+                        self.daq.abort()
+                        abort_sent = True
+                        self.aborted = True
 
-                # State is read BEFORE draining: 
-                # If it already says finished, the drain below is the last one,
-                # so this iteration's fetched block is guaranteed to include everything the instrument produced.
-                state = self.daq.trigger_state()
+                    # State is read BEFORE draining:
+                    # If it already says finished, the drain below is the last one,
+                    # so this iteration's fetched block is guaranteed to include everything the instrument produced.
+                    state = self.daq.trigger_state()
 
-                if state in self.ACTIVE:
-                    saw_active = True
-                if state == "FAILED":
-                    raise RuntimeError("DAQ6510 trigger model ended in state FAILED.")
+                    if state in self.ACTIVE:
+                        saw_active = True
+                    if state == "FAILED":
+                        raise RuntimeError("DAQ6510 trigger model ended in state FAILED.")
 
-                fetched = self.drain_buffer(writer, file)
+                    fetched = self.drain_buffer(writer, file)
 
-                # Progress is logged on a wall-clock cadence, not per iteration, so a fast poll does not flood the console.
-                now = time.perf_counter()
-                if now - last_progress >= PROGRESS_EVERY_S:
-                    last_progress = now
-                    elapsed_s: float = self.last_t or 0.0
-                    progress = f"  {self.total_saved:,} readings saved, t = {elapsed_s:.1f} s, state {state}"
-                    logger.info(progress)
+                    # Progress is logged on a wall-clock cadence, not per iteration, so a fast poll does not flood the console.
+                    now = time.perf_counter()
+                    if now - last_progress >= PROGRESS_EVERY_S:
+                        last_progress = now
+                        elapsed_s: float = self.last_t or 0.0
+                        progress = f"  {self.total_saved:,} readings saved, t = {elapsed_s:.1f} s, state {state}"
+                        logger.info(progress)
 
-                if state in self.FINISHED:
-                    # Trust IDLE only when the run has been seen active, was aborted, produced the expected count, or outlived the grace period. 
-                    # A finished state observed before any of those is a stale reply from a previous run and must not end the loop.
-                    reached: bool = self.expected_count is not None and self.total_saved >= self.expected_count
-                    trusted: bool = saw_active or abort_sent or reached or now - started > START_GRACE_S
+                    if state in self.FINISHED:
+                        # Trust IDLE only when the run has been seen active, was aborted, produced the expected count, or outlived the grace period.
+                        # A finished state observed before any of those is a stale reply from a previous run and must not end the loop.
+                        reached: bool = self.expected_count is not None and self.total_saved >= self.expected_count
+                        trusted: bool = saw_active or abort_sent or reached or now - started > START_GRACE_S
 
-                    # The drain has caught up with the write head, so there is nothing more to fetch.
-                    if trusted and self.total_saved >= self.total_written:
-                        break
+                        # The drain has caught up with the write head, so there is nothing more to fetch.
+                        if trusted and self.total_saved >= self.total_written:
+                            break
 
-                # An EMPTY trigger state after the grace period means no template was ever loaded; 
-                # This is a configuration failure, not a normal end of run.
-                if state == "EMPTY" and now - started > START_GRACE_S:
-                    raise RuntimeError("DAQ6510 trigger model is EMPTY; the template was not loaded.")
+                    # An EMPTY trigger state after the grace period means no template was ever loaded;
+                    # This is a configuration failure, not a normal end of run.
+                    if state == "EMPTY" and now - started > START_GRACE_S:
+                        raise RuntimeError("DAQ6510 trigger model is EMPTY; the template was not loaded.")
 
-                # Sleep only when the drain found nothing.
-                # A burst of new readings is copied without waiting a poll interval between each one.
-                if not fetched:
-                    time.sleep(POLL_SLEEP_S)
+                    # Sleep only when the drain found nothing.
+                    # A burst of new readings is copied without waiting a poll interval between each one.
+                    if not fetched:
+                        time.sleep(POLL_SLEEP_S)
+            finally:
+                if self.pending_row is not None:
+                    writer.writerow((*self.pending_row, ""))
+                    self.pending_row = None
 
     def update_write_position(self: Self) -> int:
         """
@@ -1139,14 +1259,14 @@ class BufferStreamer(threading.Thread):
         Write instrument readings and update the run's statistics.
 
         Each row carries a voltage in volts and an elapsed time in seconds.
-        Invalid and over-range readings still reach the CSV, but as NaN, so the trace shows a gap instead of a fabricated value.
+        Invalid and out-of-range readings still reach the CSV, but as NaN, so the trace shows a gap instead of a fabricated value.
 
         The display callback, when set, receives seconds-and-milliamps pairs.
         A reading whose timestamp cannot be placed on the plot is dropped from that callback while remaining in the CSV.
 
         Time statistics (min and max spacing, order errors, gaps) only consider readings with a usable timestamp, since a NaN time cannot be compared.
         """
-        out: list[tuple[str, str, str]] = []
+        out: list[tuple[str, str, str, str]] = []
         live: list[tuple[float, float]] = []
 
         for voltage_v, relative_s in rows:
@@ -1174,7 +1294,11 @@ class BufferStreamer(threading.Thread):
             if self.on_readings is not None and valid_time:
                 live.append((relative_s, current_ma))
 
-            out.append((f"{relative_s:.9f}", f"{voltage_v:.12g}", f"{current_ma:.6f}"))
+            row = (f"{relative_s:.9f}", f"{voltage_v:.12g}", f"{current_ma:.6f}")
+            point = (relative_s, current_ma)
+            marked = self.mark_peak(row, point)
+            if marked is not None:
+                out.append(marked)
 
             if not valid_time:
                 continue
@@ -1199,6 +1323,38 @@ class BufferStreamer(threading.Thread):
         writer.writerows(out)
         if self.on_readings is not None:
             self.on_readings(live)
+
+    def mark_peak(self: Self, row: tuple[str, str, str], point: tuple[float, float]) -> tuple[str, str, str, str] | None:
+        """
+        Finalize the previous row once its right neighbor arrives.
+
+        Count strict local maxima on the signed current trace. Invalid
+        values, repeated timestamps, and time gaps break the comparison.
+        """
+        left_t, left = self.previous_point
+        center_t, center = self.pending_point
+        right_t, right = point
+        peak_value = ""
+        if (
+            0 < center_t - left_t <= self.gap_limit_s
+            and 0 < right_t - center_t <= self.gap_limit_s
+            and center > left and center > right
+        ):
+            peak_value = f"*{center:.6f}"
+            self.peak_count += 1
+            self.recent_peaks.append(self.pending_point)
+
+        cutoff = right_t - TIME_WINDOWS_S[-1]
+        while self.recent_peaks and self.recent_peaks[0][0] < cutoff:
+            self.recent_peaks.popleft()
+
+        pending = self.pending_row
+        self.previous_point = self.pending_point
+        self.pending_point = point
+        self.pending_row = row
+        if pending is None:
+            return None
+        return (*pending, peak_value)
 
     def report_run(self: Self, requested_rate_hz: float):
         """
@@ -1232,7 +1388,7 @@ class BufferStreamer(threading.Thread):
         if shortfall:
             warnings.append(f"WARNING: only {n:,} of {expected:,} requested readings were obtained.")
         if self.overflows:
-            warnings.append(f"WARNING: {self.overflows:,} readings were over-range (> range); stored as nan current.")
+            warnings.append(f"WARNING: {self.overflows:,} readings were out-of-range (> range); stored as nan current.")
         if self.invalid:
             warnings.append(f"WARNING: {self.invalid:,} readings were invalid; stored as nan current.")
 
@@ -1278,8 +1434,767 @@ class BufferStreamer(threading.Thread):
 
 
 # --------------------------------------------------------------------------------------
-# Command line
+# Channels
 # --------------------------------------------------------------------------------------
+# Discover and configure the scanner inputs installed in a Keithley DAQ6510.
+#
+# The inventory comes from the scanner cards. It includes inputs that have
+# never been labeled, configured for a measurement, or added to a scan.
+#
+# Readback, planning, and applying changes are separate operations. The
+# front end can show the exact SCPI plan before sending it. The apply methods
+# verify that the instrument and its relevant settings still match the
+# snapshot used to build the plan.
+
+@dataclass
+@with_config(ConfigDict(frozen=True, allow_inf_nan=False))
+class CaptureProfile:
+    """
+    Per-channel startup settings for a timed current capture.
+
+    The INI can override the fixed range, integration, and run length.
+    Local shunt and timing settings do not belong to instrument readback.
+    """
+
+    address: str
+    label: str = ""
+
+    function: str = "VOLT:DC"
+    range_value: float = RANGE_V
+
+    autorange: bool = False
+    autozero: bool = AUTOZERO
+
+    nplc: float = Field(default=NPLC, ge=MIN_NPLC, le=MAX_NPLC)
+    rate_hz: float = Field(default=RATE_HZ, gt=0)
+
+    duration_s: float = Field(default=DURATION_S, ge=MIN_DURATION_S, le=MAX_DURATION_S)
+    samples_count: int | None = Field(default=None, gt=0)
+
+    shunt_ohm: float = Field(default=SHUNT_OHM, gt=0)
+
+    @field_validator("range_value")
+    @classmethod
+    def validate_range(cls: type[Self], value: float, info: ValidationInfo) -> float:
+        function = info.data.get("function", "VOLT:DC")
+        if function.upper() in ("VOLT", "VOLT:DC") and value not in VOLTAGE_RANGES_V:
+            raise ValueError("Select a supported DC voltage range.")
+        return value
+
+    @property
+    def title(self: Self) -> str:
+        address = f"CH{self.address}"
+        if self.label:
+            return f"{self.label} · {address}"
+        return address
+
+
+def load_capture_profiles(path: Path) -> tuple[CaptureProfile, ...]:
+    """
+    Load channel sections before opening VISA.
+    A missing file leaves channel selection to discovery.
+    Invalid settings identify the INI and section.
+    """
+    config = ConfigParser(interpolation=None)
+    try:
+        with path.open(encoding="utf-8") as file:
+            config.read_file(file)
+    except FileNotFoundError:
+        return ()
+
+    profiles: list[CaptureProfile] = []
+
+    for section in config.sections():
+        address = section.removeprefix("channel.")
+
+        if address == section:
+            continue
+        if re.fullmatch(r"[1-9][0-9]*", address) is None:
+            raise ValueError(f"{path} has an invalid channel section: {section}.")
+
+        # Read only editable acquisition values. Empty entries use the
+        # same constants as an input with no profile.
+        settings = config[section]
+        try:
+            label = settings.get("label", "")
+            function = settings.get("function") or "VOLT:DC"
+
+            range_value = float(settings.get("range_value") or RANGE_V)
+            autozero = bool(settings.getboolean("autozero") if settings.get("autozero") else AUTOZERO)
+            autorange = bool(settings.getboolean("autorange") if settings.get("autorange") else False)
+
+            nplc = float(settings.get("nplc") or NPLC)
+            rate_hz = float(settings.get("rate_hz") or RATE_HZ)
+            duration_s = float(settings.get("duration_s") or DURATION_S)
+
+            count_text = settings.get("samples_count", "").strip()
+            samples_count = int(count_text) if count_text else None
+            shunt_ohm = float(settings.get("shunt_ohm") or SHUNT_OHM)
+
+            profile = CaptureProfile(
+                address, label, function,
+                range_value, autorange, autozero,
+                nplc, rate_hz, duration_s, samples_count,
+                shunt_ohm
+            )
+
+        except ValueError as error:
+            raise ValueError(f"{path} [{section}]: {error}") from error
+        profiles.append(profile)
+
+    return tuple(profiles)
+
+
+def find_capture_profile(profiles: tuple[CaptureProfile, ...], requested: str) -> CaptureProfile | None:
+    """Prefer a physical address, then accept an unambiguous edited label."""
+    for profile in profiles:
+        if profile.address == requested:
+            return profile
+
+    matches = [profile for profile in profiles if profile.label and profile.label.casefold() == requested.casefold()]
+    if len(matches) > 1:
+        raise ValueError(f"Channel label {requested!r} is ambiguous in the INI.")
+    return matches[0] if matches else None
+
+
+@dataclass
+@with_config(ConfigDict(frozen=True, allow_inf_nan=False))
+class ScannerInput:
+    """
+    One physical input and the capabilities reported for its scanner card.
+
+    The address includes the slot prefix and identifies the input even when the hardware label is blank.
+    The label can change during configuration.
+    """
+
+    address: int
+    slot: int
+    module: str
+    functions: tuple[str, ...]
+    label: str
+
+    @property
+    def title(self: Self) -> str:
+        """Return a display name that always includes the physical address."""
+        address = f"CH{self.address}"
+        if self.label:
+            return f"{self.label} · {address}"
+        return address
+
+    def supports_voltage_capture(self: Self) -> bool:
+        """Report whether this input can measure DC voltage across the scope's shunt."""
+        return "VOLT:DC" in self.functions
+
+
+@dataclass
+@with_config(ConfigDict(frozen=True, allow_inf_nan=False))
+class ChannelValues:
+    """
+    Settings read from the instrument or requested by the operator.
+
+    None leaves an optional setting alone when building a plan.
+    The empty string is a valid label and clears the hardware label when applied.
+    """
+
+    label: Annotated[str, Field(max_length=MAX_CHANNEL_LABEL_LENGTH)]
+    function: str
+
+    range_value: float | None = Field(default=None, gt=0)
+    autorange: bool | None = None
+    nplc: float | None = Field(default=None, ge=MIN_NPLC, le=MAX_NPLC)
+
+    sensor: str | None = None
+    thermocouple: str | None = None
+
+    @field_validator("label")
+    @classmethod
+    def validate_label(cls: type[Self], label: str) -> str:
+        """Keep instrument labels within the quoted SCPI string and device limits."""
+        if label and (label[0].isdigit() or not label.isascii() or not label.isprintable() or '"' in label):
+            raise ValueError("Use a printable ASCII label without quotes or a leading digit.")
+        return label
+
+
+@dataclass
+@with_config(ConfigDict(frozen=True, allow_inf_nan=False))
+class ChannelReadback:
+    """
+    Snapshot of the input's measurement settings and read-only details.
+
+    Timing and filter values stay in the instrument's text format.
+    An empty value indicates that the detail does not apply to the function.
+    """
+
+    channel: ScannerInput
+    values: ChannelValues
+
+    relay_state: str
+    delay_s: str
+
+    aperture_s: str = ""
+    detector_bw_hz: str = ""
+    autozero: str = ""
+
+    filter_state: str = ""
+    filter_count: str = ""
+    filter_type: str = ""
+
+    automatic_delay: str = ""
+
+
+@dataclass
+@with_config(ConfigDict(frozen=True, allow_inf_nan=False))
+class ScannerState:
+    """
+    Inventory, scan settings, and buffer metadata from one instrument session.
+
+    The identity ties this snapshot to its source instrument.
+    The scan list is kept in its original SCPI form so it can also serve as the baseline for detecting changes before a scan is updated.
+    """
+
+    identity: str
+    resource: str
+    line_hz: float
+    terminals: str
+
+    modules: tuple[str, ...]
+    inputs: tuple[ScannerInput, ...]
+
+    scan_list: str
+    scan_count: int
+    scan_steps: int
+    scan_state: str
+
+    buffer: str
+    buffered: int
+
+    def input_at(self: Self, address: int) -> ScannerInput:
+        """Look up a physical address selected from this discovery snapshot."""
+        for channel in self.inputs:
+            if channel.address == address:
+                return channel
+        raise ValueError(f"CH{address} is outside the discovered measurement inputs.")
+
+    def with_channel_label(self: Self, channel: ScannerInput, label: str) -> Self:
+        """Refresh the inventory label from a channel readback. The physical address and card capabilities remain the same."""
+        updated = ScannerInput(channel.address, channel.slot, channel.module, channel.functions, label)
+        inputs = tuple(updated if entry.address == channel.address else entry for entry in self.inputs)
+        return replace(self, inputs=inputs)
+
+
+def channel_token(token: str) -> str:
+    """Normalize quoted SCPI enum responses while retaining unknown functions."""
+    return token.strip().strip('"').strip("'").upper()
+
+
+def channel_range(daq: SMUKeithleyDAQ6510, slot: int, kind: str) -> range:
+    """
+    Read a capability's first and last channel.
+    Cards report local channel numbers, so translate them to the address used by the ROUTe commands.
+    """
+    start = int(daq.query_scpi(f"SYST:CARD{slot}:{kind}?"))
+    end = int(daq.query_scpi(f"SYST:CARD{slot}:{kind}:END?"))
+    if start == end == 0:
+        return range(0)
+
+    # Accept both the card-local range and a range that already includes
+    # the slot prefix. Reject a range that would cross the slot boundary.
+    offset = slot * SCANNER_SLOT_WIDTH
+    if 0 < start <= end < SCANNER_SLOT_WIDTH:
+        return range(offset + start, offset + end + 1)
+    if offset < start <= end < offset + SCANNER_SLOT_WIDTH:
+        return range(start, end + 1)
+    raise RuntimeError(f"Unexpected {kind} input range for slot {slot}: {start}–{end}.")
+
+
+def scanner_inputs(daq: SMUKeithleyDAQ6510) -> tuple[tuple[str, ...], tuple[ScannerInput, ...]]:
+    """
+    Discover 2-wire and current inputs without relying on scan membership or existing labels.
+    Matrix cards and pseudo cards have no usable DMM inputs here.
+    """
+    modules: list[str] = []
+    inputs: list[ScannerInput] = []
+
+    for slot in SCANNER_SLOTS:
+        identity = daq.query_scpi(f"SYST:CARD{slot}:IDN?")
+        error = daq.query_scpi("SYST:ERR?")
+        code = int(error.split(",", 1)[0])
+
+        if code == NO_SCANNER_CARD_ERROR:
+            modules.append(f"Slot {slot}: empty")
+            continue
+
+        if code:
+            raise RuntimeError(f"Reading scanner slot {slot}: {error}")
+
+        model = re.search(r"\b77\d{2}\b", identity)
+        if model is None:
+            empty = channel_token(identity)
+            if empty not in ("", "0", "NONE", "EMPTY", "NO CARD", "NO CARD INSTALLED"):
+                raise RuntimeError(f"Unrecognized scanner in slot {slot}: {identity}")
+            modules.append(f"Slot {slot}: empty")
+            continue
+
+        modules.append(f"Slot {slot}: {identity}")
+        module = model.group()
+        if module == "7709" or "PSEUDO" in identity.upper():
+            continue
+
+        voltage = channel_range(daq, slot, "VCH")
+        current = channel_range(daq, slot, "ACH")
+        addresses = sorted(set(voltage).union(current))
+
+        # Determine functionality from the card groups. A fresh channel may
+        # have no measurement function, but it can still be selected here.
+        for address in addresses:
+            voltage_functions = VOLTAGE_FUNCTIONS if address in voltage else ()
+            current_functions = CURRENT_FUNCTIONS if address in current else ()
+
+            functions = (*voltage_functions, *current_functions)
+            label = daq.query_scpi(f"ROUT:LAB? (@{address})")
+
+            channel = ScannerInput(address, slot, module, functions, label)
+            inputs.append(channel)
+
+    daq.raise_on_instrument_error("scanner discovery")
+    return tuple(modules), tuple(inputs)
+
+
+def read_scanner(daq: SMUKeithleyDAQ6510) -> ScannerState:
+    """
+    Read scanner inventory first, then capture scan and buffer metadata.
+
+    The inventory is the source for selecting inputs.
+    Scan state and buffer counters describe the instrument at the time of this readback.
+    """
+    daq.require_idle()
+    daq.raise_on_instrument_error("before scanner discovery")
+
+    modules, inputs = scanner_inputs(daq)
+
+    terminals = daq.query_scpi("ROUT:TERM?")
+    scan_list = daq.query_scpi("ROUT:SCAN?")
+
+    scan_count = int(daq.query_scpi("ROUT:SCAN:COUN:SCAN?"))
+    scan_steps = int(daq.query_scpi("ROUT:SCAN:COUN:STEP?"))
+    scan_state = daq.query_scpi("ROUT:SCAN:STAT?")
+
+    buffer = daq.query_scpi("ROUT:SCAN:BUFF?").strip('"')
+    buffered_text = daq.query_scpi(f'TRAC:ACT? "{buffer}"')
+    buffered = int(buffered_text)
+
+    daq.raise_on_instrument_error("scanner readback")
+
+    identity = daq.identity
+    resource = daq.resource_name
+    line_hz = daq.line_hz
+    return ScannerState(
+        identity, resource, line_hz, terminals, modules, inputs,
+        scan_list, scan_count, scan_steps, scan_state, buffer, buffered
+    )
+
+
+def read_channel(daq: SMUKeithleyDAQ6510, channel: ScannerInput) -> ChannelReadback:
+    """
+    Read common routing settings first.
+    Query function settings only when that function is already configured on the requested input.
+    """
+    daq.require_idle()
+    daq.raise_on_instrument_error("before channel readback")
+
+    target = f"(@{channel.address})"
+
+    label = daq.query_scpi(f"ROUT:LAB? {target}")
+    response = daq.query_scpi(f"SENS:FUNC? {target}")
+
+    function = channel_token(response)
+    if function in ("VOLT", "CURR"):
+        function = f"{function}:DC"
+
+    # Range and autorange do not apply to a temperature measurement.
+    prefix = f"SENS:{function}"
+
+    range_value = None
+    autorange = None
+    nplc = None
+    sensor = None
+    thermocouple = None
+
+    aperture_s = ""
+    detector_bw_hz = ""
+    autozero = ""
+    filter_state = ""
+    filter_count = ""
+    filter_type = ""
+    automatic_delay = ""
+
+    if function in channel.functions:
+        if function == "TEMP":
+            response = daq.query_scpi(f"{prefix}:TRAN? {target}")
+            sensor = channel_token(response)
+            if sensor == "TC":
+                response = daq.query_scpi(f"{prefix}:TC:TYPE? {target}")
+                thermocouple = channel_token(response)
+        else:
+            range_value = float(daq.query_scpi(f"{prefix}:RANG? {target}"))
+            response = daq.query_scpi(f"{prefix}:RANG:AUTO? {target}")
+            autorange = response in ("1", "ON")
+
+        automatic_delay = daq.query_scpi(f"{prefix}:DEL:AUTO? {target}")
+        if function in AC_FUNCTIONS:
+            detector_bw_hz = daq.query_scpi(f"{prefix}:DET:BAND? {target}")
+        else:
+            nplc = float(daq.query_scpi(f"{prefix}:NPLC? {target}"))
+            aperture_s = daq.query_scpi(f"{prefix}:APER? {target}")
+
+            filter_state = daq.query_scpi(f"{prefix}:AVER:STAT? {target}")
+            filter_count = daq.query_scpi(f"{prefix}:AVER:COUN? {target}")
+            filter_type = daq.query_scpi(f"{prefix}:AVER:TCON? {target}")
+
+            autozero = daq.query_scpi(f"{prefix}:AZER? {target}")
+
+    relay_state = daq.query_scpi(f"ROUT:STAT? {target}")
+    delay_s = daq.query_scpi(f"ROUT:DEL? {target}")
+    daq.raise_on_instrument_error(f"channel {channel.address} readback")
+
+    values = ChannelValues(label, function, range_value, autorange, nplc, sensor, thermocouple)
+    return ChannelReadback(
+        channel, values, relay_state, delay_s,
+        aperture_s, detector_bw_hz, autozero,
+        filter_state, filter_count, filter_type, automatic_delay
+    )
+
+
+def channel_commands(before: ChannelReadback, after: ChannelValues, line_hz: float) -> tuple[str, ...]:
+    """
+    Build a per-channel plan. Function changes come first because the remaining
+    commands address settings for the requested function.
+    """
+    channel = before.channel
+    previous = before.values
+    changed_function = after.function != previous.function
+
+    if changed_function and after.function not in channel.functions:
+        raise ValueError(f"{after.function} is unavailable on CH{channel.address}.")
+
+    max_nplc = MAX_NPLC if round(line_hz) == 60 else 12.0
+    if after.nplc is not None and after.nplc > max_nplc:
+        raise ValueError(f"NPLC must be at most {max_nplc:g} on a {line_hz:g} Hz line.")
+    if after.nplc is not None and after.function in AC_FUNCTIONS:
+        raise ValueError("AC measurements use detector bw for timing.")
+
+    target = f"(@{channel.address})"
+    prefix = f"SENS:{after.function}"
+
+    commands: list[str] = []
+
+    # Select the new function before writing any settings that belong to it.
+    if changed_function:
+        commands.append(f'SENS:FUNC "{after.function}", {target}')
+    if after.label != previous.label:
+        commands.append(f'ROUT:LAB "{after.label}", {target}')
+    if after.function not in channel.functions:
+        return tuple(commands)
+
+    if after.nplc is not None and (changed_function or after.nplc != previous.nplc):
+        commands.append(f"{prefix}:NPLC {after.nplc:g}, {target}")
+
+    if after.function == "TEMP":
+        if after.sensor is not None and after.sensor not in TEMPERATURE_SENSORS:
+            raise ValueError("Select a supported temperature sensor.")
+
+        changed_sensor = changed_function or after.sensor != previous.sensor
+        if after.sensor is not None and changed_sensor:
+            commands.append(f"{prefix}:TRAN {after.sensor}, {target}")
+
+        if after.sensor == "TC" and after.thermocouple is not None:
+            if after.thermocouple not in THERMOCOUPLE_TYPES:
+                raise ValueError("Select a supported thermocouple type.")
+
+            if changed_sensor or after.thermocouple != previous.thermocouple:
+                commands.append(f"{prefix}:TC:TYPE {after.thermocouple}, {target}")
+
+        return tuple(commands)
+
+    # Setting a fixed range implicitly disables autorange on the DAQ6510.
+    if after.autorange is not True and after.range_value is not None:
+        if changed_function or after.range_value != previous.range_value:
+            commands.append(f"{prefix}:RANG {after.range_value:g}, {target}")
+
+    if after.autorange is not None and (changed_function or after.autorange != previous.autorange):
+        state = "ON" if after.autorange else "OFF"
+        commands.append(f"{prefix}:RANG:AUTO {state}, {target}")
+
+    return tuple(commands)
+
+
+def scan_addresses(channel_list: str, inputs: tuple[ScannerInput, ...]) -> tuple[int, ...]:
+    """
+    Expand a simple numeric scan list into discovered input addresses.
+
+    Preserve the operator's ordering.
+    A complex scan is retained as instrument text until the operator explicitly supplies a numeric list.
+    """
+    text = channel_list.strip()
+    if text.startswith("(@") and text.endswith(")"):
+        text = text[2:-1].strip()
+    if not text:
+        return ()
+
+    available = {channel.address for channel in inputs}
+    addresses: list[int] = []
+
+    for item in text.split(","):
+        parts = re.fullmatch(r"([0-9]{1,3})(?:\s*:\s*([0-9]{1,3}))?", item.strip())
+        if parts is None:
+            raise ValueError("Use comma-separated channel numbers or ranges, such as 101,103:105.")
+
+        first = int(parts[1])
+        last = int(parts[2] or parts[1])
+        if first > last:
+            raise ValueError("A channel range must be in ascending order.")
+
+        for address in range(first, last + 1):
+            if address not in available:
+                raise ValueError(f"CH{address} is outside the discovered measurement inputs.")
+            addresses.append(address)
+
+    return tuple(addresses)
+
+
+def scan_commands(state: ScannerState, channel_list: str, count: int) -> tuple[str, ...]:
+    """
+    Plan only the scan settings that differ from their readback values.
+
+    Changing the scan count alone leaves the original scan list intact.
+    An edited list must refer to inputs present in the inventory.
+    """
+    if not 0 <= count <= MAX_SCAN_COUNT:
+        raise ValueError(f"Scan count must be between 0 and {MAX_SCAN_COUNT:,}.")
+
+    commands: list[str] = []
+    if channel_list != state.scan_list:
+        addresses = scan_addresses(channel_list, state.inputs)
+        text = ",".join(str(address) for address in addresses)
+        commands.append(f"ROUT:SCAN:CRE (@{text})")
+
+    if count != state.scan_count:
+        commands.append(f"ROUT:SCAN:COUN:SCAN {count}")
+
+    return tuple(commands)
+
+
+def verify_scanner_identity(daq: SMUKeithleyDAQ6510, state: ScannerState):
+    """
+    Require a newly opened session to point to the instrument that supplied the discovery snapshot.
+    USB discovery or a reused address can otherwise point to a different unit between opening the dialog and applying changes.
+    """
+    if daq.identity != state.identity:
+        raise RuntimeError("The connected instrument changed. Read the hardware again.")
+
+
+def read_discovered_channel(state: ScannerState, address: int, daq: SMUKeithleyDAQ6510) -> ChannelReadback:
+    """
+    Resolve a selected physical address against the last scanner inventory
+    and read its live settings from that same instrument.
+    """
+    verify_scanner_identity(daq, state)
+    channel = state.input_at(address)
+    return read_channel(daq, channel)
+
+
+def write_configuration(daq: SMUKeithleyDAQ6510, state: ScannerState, commands: tuple[str, ...]):
+    """
+    Verify device identity and trigger state again immediately before writing.
+    Check each command so later settings are skipped if the instrument rejects
+    an earlier one. Accepted commands may already have taken effect.
+    """
+    verify_scanner_identity(daq, state)
+    daq.require_idle()
+    daq.raise_on_instrument_error("before configuration")
+
+    for command in commands:
+        daq.write_scpi(command)
+        daq.raise_on_instrument_error(command)
+
+
+def apply_channel_configuration(
+    state: ScannerState,
+    before: ChannelReadback,
+    requested: ChannelValues,
+    commands: tuple[str, ...],
+    daq: SMUKeithleyDAQ6510
+) -> ChannelReadback:
+    """
+    Apply a reviewed channel plan and return the settings the instrument accepted.
+
+    Read the input again before writing so front-panel edits made after the
+    preview are preserved. Compare the returned label and function to the
+    request. Return the actual numeric settings because the instrument can
+    round a requested range to one of its supported ranges.
+    """
+    channel = before.channel
+    current = read_discovered_channel(state, channel.address, daq)
+    if current.values != before.values:
+        raise RuntimeError("The channel changed since readback. Read the hardware again before applying.")
+
+    write_configuration(daq, state, commands)
+
+    result = read_channel(daq, channel)
+    accepted = result.values
+    if accepted.label != requested.label or accepted.function != requested.function:
+        raise RuntimeError("The accepted label or function differs from the request. Read hardware again.")
+
+    return result
+
+
+def apply_scan_configuration(
+    state: ScannerState,
+    channel_list: str,
+    count: int,
+    commands: tuple[str, ...],
+    daq: SMUKeithleyDAQ6510
+) -> ScannerState:
+    """
+    Apply a reviewed scan plan if the device's list and count are still current.
+
+    After writing, compare the count and any replaced list with the request.
+    Expand numerical ranges before comparing so equivalent instrument
+    responses are accepted even when formatted differently.
+    """
+    verify_scanner_identity(daq, state)
+    daq.require_idle()
+
+    current_list = daq.query_scpi("ROUT:SCAN?")
+    if current_list != state.scan_list:
+        raise RuntimeError("The scan list changed since readback. Read the hardware again.")
+
+    current_count = int(daq.query_scpi("ROUT:SCAN:COUN:SCAN?"))
+    if current_count != state.scan_count:
+        raise RuntimeError("The scan count changed since readback. Read the hardware again.")
+
+    addresses = None
+    if channel_list != state.scan_list:
+        addresses = scan_addresses(channel_list, state.inputs)
+
+    write_configuration(daq, state, commands)
+
+    result = read_scanner(daq)
+    if result.scan_count != count:
+        raise RuntimeError("The accepted scan count differs from the request. Read hardware again.")
+
+    if addresses is not None:
+        accepted = scan_addresses(result.scan_list, result.inputs)
+        if accepted != addresses:
+            raise RuntimeError("The accepted scan list differs from the request. Read hardware again.")
+
+    return result
+
+
+def resolve_channel(daq: SMUKeithleyDAQ6510, requested: str) -> str:
+    """
+    Resolve a CLI argument to the physical address of a discovered voltage input.
+
+    Compare against live hardware labels and return the address used by the
+    acquisition driver. A label is optional, so an address also works on a
+    newly installed card.
+    """
+    daq.require_idle()
+    daq.raise_on_instrument_error("before channel selection")
+
+    _, inputs = scanner_inputs(daq)
+    for channel in inputs:
+        address = str(channel.address)
+        if channel.supports_voltage_capture() and requested in (address, channel.label):
+            return address
+
+    raise ValueError(f"No discovered voltage input matches {requested!r}.")
+
+
+def save_scanner(path: Path, state: ScannerState, readings: tuple[ChannelReadback, ...]):
+    """
+    Write an INI snapshot of the instrument and channels read in this session.
+    Preserve local descriptions and file references by address when refreshing a snapshot.
+    Disable interpolation so percent signs in labels and descriptions remain literal.
+    """
+    previous = ConfigParser(interpolation=None)
+    try:
+        with path.open(encoding="utf-8") as file:
+            previous.read_file(file)
+    except FileNotFoundError:
+        pass
+    except ConfigError as error:
+        raise ValueError(f"Cannot preserve descriptions from {path.name}: {error}") from error
+
+    config = ConfigParser(interpolation=None)
+
+    config["connection"] = {"resource": state.resource}
+    config["instrument"] = {"identity": state.identity, "line_hz": str(state.line_hz), "terminals": state.terminals}
+    config["scan"] = {
+        "channels": state.scan_list, "state": state.scan_state,
+        "scan_count": str(state.scan_count), "scan_steps": str(state.scan_steps),
+        "buffer": state.buffer, "buffered_readings": str(state.buffered)
+    }
+
+    for channel in state.inputs:
+        section = f"channel.{channel.address}"
+
+        # Description is operator metadata.
+        # Refresh the instrument fields and carry over only the notes stored for this address in this file.
+        about_ch = previous.get(section, "about_ch", fallback=None)
+        if about_ch is None:
+            about_ch = previous.get(section, "description", fallback="")
+
+        details_ch = previous.get(section, "details_ch", fallback=None)
+        if details_ch is None:
+            details_ch = previous.get(section, "description_file", fallback="")
+
+        # ConfigParser indents continuation lines when writing this block.
+        marker = '"""'
+        if not (about_ch.startswith(marker + "\n") and about_ch.endswith("\n" + marker)):
+            lines = (marker, about_ch, marker) if about_ch else (marker, marker)
+            about_ch = "\n".join(lines)
+
+        config[section] = {
+            "slot": str(channel.slot),
+            "module": channel.module,
+            "label": channel.label,
+            "about_ch": about_ch,
+            "details_ch": details_ch
+        }
+
+        for key in ("rate_hz", "duration_s", "samples_count", "shunt_ohm"):
+            value = previous.get(section, key, fallback=None)
+            if value is not None:
+                config[section][key] = value
+
+    for reading in readings:
+        section = config[f"channel.{reading.channel.address}"]
+        for source in (reading.values, reading):
+            for field in fields(source):
+                key = field.name
+                if key in ("channel", "values"):
+                    continue
+                value = getattr(source, key)
+                if value is not None and value != "":
+                    section[key] = str(value)
+
+    with path.open("w", encoding="utf-8") as file:
+        config.write(file)
+
+
+# --------------------------------------------------------------------------------------
+# Cli
+# --------------------------------------------------------------------------------------
+# Text-mode front end that runs one DAQ6510 capture and reports it.
+#     1. Parses acquisition arguments, validates them.
+#     2. Drives the capture through the same worker and streamer the GUI uses.
+#     3. Prints a quality and rate, summary when the run ends.
+# Errors surface as a non-zero (1-PyVISA/2-Workers) exit status with a one-line reason.
+
+logger = logging.getLogger(__name__)
+
+
 class MeasurementParser(argparse.ArgumentParser):
     def error(self: Self, message: str) -> NoReturn:
         detail = " ".join(message.splitlines())
@@ -1289,64 +2204,58 @@ class MeasurementParser(argparse.ArgumentParser):
 
 def build_parser() -> argparse.ArgumentParser:
     """
-    Build the CLI parser, deriving the channel choices from the wiring map.
+    Build the CLI parser. The instrument resolves the channel after parsing.
     The description carries the accepted:
         * value ranges, the rate limit implied by NPLC and line frequency, the duration/count precedence;
         * the formula sheet, so ``--help`` is the single reference for the CLI;
     """
 
-    channel_names = " | ".join(CHANNEL_MAP)
     description = (
-        "================================================================================\n"
-        "                    Keithley DAQ6510 Current Measurement                        \n"
-        "================================================================================\n"
-        "Measures DC voltage through a 0.1 ohm shunt and converts it to current.         \n"
-        "The DAQ6510 samples on its own clock into defbuffer1; the PC streams it to CSV. \n"
-        "--------------------------------------------------------------------------------\n"
-        "ACCEPTED VALUES                                                                 \n"
-        f"channel : {channel_names:<70}                                                  \n"
-        "duration: 0.0000005...100000 s; used only when count is not specified           \n"
-        "rate    : > 0 Hz; used by both duration and count modes                         \n"
-        "count   : >= 1 reading; overrides duration when specified                       \n"
-        "NPLC    : 0.0005...15 at 60 Hz | 0.0005...12 at 50/400 Hz                       \n"
-        "--------------------------------------------------------------------------------\n"
-        "RATE LIMIT                                                                      \n"
-        "A reading takes NPLC / line-frequency seconds. At 50 Hz, NPLC 1 = 20 ms, so the \n"
-        "rate cannot exceed 50 readings/s. For 100 readings/s use NPLC <= 0.5 (e.g. 0.1).\n"
-        "--------------------------------------------------------------------------------\n"
-        "MEASUREMENT MODES                                                               \n"
-        "duration only : -d controls DurationLoop                                        \n"
-        "count only    : -c controls SimpleLoop                                          \n"
-        "count + dur.  : -c wins; supplied -d value is ignored                           \n"
-        "neither       : default duration = 600 s                                        \n"
-        "--------------------------------------------------------------------------------\n"
-        "EXAMPLES                                                                        \n"
-        "duration mode : -ch CL30 -d 1800 -s 100 -n 0.1                                  \n"
-        "count mode    : -ch CL30 -c 1000 -s 100 -n 0.1                                  \n"
-        'fixed address : -n 0.1 --resource "USB0::0x05E6::0x6510::<serial>::INSTR"       \n'
-        "--------------------------------------------------------------------------------\n"
-        "FORMULA                            |     INPUT -> OUTPUT                        \n"
-        "--------------------------------------------------------------------------------\n"
-        "interval = 1 / rate                |     sample rate -> requested interval      \n"
-        "duration = count / rate            |     sample count + rate -> duration        \n"
-        "aperture = NPLC / line frequency   |     NPLC -> DAQ6510 integration time       \n"
-        "delay = max(0, interval - aperture)|     trigger delay before each reading      \n"
-        "current = voltage / shunt * 1000   |     voltage + shunt -> current [mA]        \n"
-        "================================================================================\n"
+        "================================================================================ \n"
+        "                    Keithley DAQ6510 Current Measurement                         \n"
+        "================================================================================ \n"
+        "Measures DC voltage through a 0.1 ohm shunt and converts it to current.          \n"
+        "The DAQ6510 samples on its own clock into defbuffer1; the PC streams it to CSV.  \n"
+        "-------------------------------------------------------------------------------- \n"
+        "ACCEPTED VALUES                                                                  \n"
+        "channel : scanner address or a label stored on the DAQ6510                       \n"
+        "duration: 0.0000005...100000 s; used only when count is not specified            \n"
+        "rate    : > 0 Hz; used by both duration and count modes                          \n"
+        "count   : >= 1 reading; overrides duration when specified                        \n"
+        "NPLC    : 0.0005...15 at 60 Hz | 0.0005...12 at 50/400 Hz                        \n"
+        "-------------------------------------------------------------------------------- \n"
+        "RATE LIMIT                                                                       \n"
+        "A reading takes NPLC / line-frequency seconds. At 50 Hz, NPLC 1 = 20 ms, so the  \n"
+        "rate cannot exceed 50 readings/s. For 100 readings/s use NPLC <= 0.5 (e.g. 0.1). \n"
+        "-------------------------------------------------------------------------------- \n"
+        "MEASUREMENT MODES                                                                \n"
+        "duration only : -d controls DurationLoop                                         \n"
+        "count only    : -c controls SimpleLoop                                           \n"
+        "count + dur.  : -c wins; supplied -d value is ignored                            \n"
+        "neither       : default duration = 600 s                                         \n"
+        "-------------------------------------------------------------------------------- \n"
+        "EXAMPLES                                                                         \n"
+        "duration mode : -ch 102 -d 1800 -s 100 -n 0.1                                    \n"
+        "count mode    : -ch 102 -c 1000 -s 100 -n 0.1                                    \n"
+        'fixed address : -ch 102 -n 0.1 --resource "USB0::0x05E6::0x6510::<serial>::INSTR"\n'
+        "-------------------------------------------------------------------------------- \n"
+        "FORMULA                            |     INPUT -> OUTPUT                         \n"
+        "-------------------------------------------------------------------------------- \n"
+        "interval = 1 / rate                |     sample rate -> requested interval       \n"
+        "duration = count / rate            |     sample count + rate -> duration         \n"
+        "aperture = NPLC / line frequency   |     NPLC -> DAQ6510 integration time        \n"
+        "delay = max(0, interval - aperture)|     trigger delay before each reading       \n"
+        "current = voltage / shunt * 1000   |     voltage + shunt -> current [mA]         \n"
+        "================================================================================ \n"
     )
 
     parser = MeasurementParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
 
-    parser.add_argument("-ch", "--channel", choices=CHANNEL_MAP, default=DEFAULT_CHANNEL, help="Mapped measurement point")
-    parser.add_argument("-d", "--duration", type=float, default=DEFAULT_DURATION_S, metavar="SECONDS", help="Duration mode time in seconds: 0.0000005...100000 (default: 600; ignored when -c/--count is used)")
-    parser.add_argument("-s", "--rate", type=float, default=DEFAULT_RATE_HZ, metavar="HZ", help="Requested sample rate in Hz: must be > 0 (default: 100; limited by NPLC and DAQ6510 overhead)")
+    parser.add_argument("-ch", "--channel", required=True, help="Scanner address or a label stored on the DAQ6510")
+    parser.add_argument("-d", "--duration", type=float, metavar="SECONDS", help="Duration mode time in seconds: 0.0000005...100000 (default: 600; ignored when -c/--count is used)")
+    parser.add_argument("-s", "--rate", type=float, metavar="HZ", help="Requested sample rate in Hz: must be > 0 (default: 100; limited by NPLC and DAQ6510 overhead)")
     parser.add_argument("-c", "--count", type=int, default=None, metavar="SAMPLES", help="Count mode exact readings: must be >= 1; overrides --duration and uses count / rate as nominal duration")
-    parser.add_argument("-n", "--nplc", type=float, required=True, help="NPLC integration: 0.0005...15 at 60 Hz or 0.0005...12 at 50/400 Hz (use <= 0.5 for 100 Hz at 50 Hz mains)")
-
-    for name, address in CHANNEL_MAP.items():
-        option = f"--{name.lower()}"
-        help_text = f"Override the DAQ channel for {name} (default: {address})"
-        parser.add_argument(option, default=address, metavar="CH", help=help_text)
+    parser.add_argument("-n", "--nplc", type=float, help="Override the INI or default NPLC integration: 0.0005...15 at 60 Hz or 0.0005...12 at 50/400 Hz (use <= 0.5 for 100 Hz at 50 Hz mains)")
 
     parser.add_argument("--resource", default=None, metavar="VISA", help="Exact VISA resource string; skips auto-detection (USB0::0x05E6::0x6510::<serial>::INSTR | TCPIP0::<ip>::inst0::INSTR)")
     parser.add_argument("--no-plot", action="store_true", help="Write the CSV only; skip the PNG plot")
@@ -1356,18 +2265,18 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def validate(args: argparse.Namespace, channels: dict[str, str], parser: argparse.ArgumentParser):
+def validate(args: argparse.Namespace, parser: argparse.ArgumentParser):
     """Reject invalid options before opening a VISA session."""
-    if args.rate <= 0:
+    if args.rate is not None and (not math.isfinite(args.rate) or args.rate <= 0):
         parser.error("--rate must be greater than 0 Hz.")
-    if args.count is None and not MIN_DURATION_S <= args.duration <= MAX_DURATION_S:
+    if args.count is None and args.duration is not None and not MIN_DURATION_S <= args.duration <= MAX_DURATION_S:
         parser.error("--duration must be between 0.0000005 and 100000 seconds.")
     if args.count is not None and args.count <= 0:
         parser.error("--count must be at least 1 reading.")
-    if args.nplc <= 0:
+    if args.nplc is not None and (not math.isfinite(args.nplc) or args.nplc <= 0):
         parser.error("--nplc must be greater than 0.")
-    if not channels[args.channel].isdigit() or int(channels[args.channel]) <= 0:
-        parser.error(f"Invalid channel mapping for {args.channel}: {channels[args.channel]}")
+    if not args.channel.strip():
+        parser.error("--channel requires a scanner address or instrument label.")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1387,16 +2296,45 @@ def main(argv: list[str] | None = None) -> int:
     interrupted = False
 
     try:
-        channels: dict[str, str] = {name: getattr(args, name.lower()) for name in CHANNEL_MAP}
-        validate(args, channels, parser)
-        channel: str = channels[args.channel]
+        validate(args, parser)
+        path = Path(CHANNEL_CONFIG_PATH)
+
+        profiles = load_capture_profiles(path)
+        profile = find_capture_profile(profiles, args.channel)
+        requested = profile.address if profile is not None else args.channel
 
         with open_daq(args.resource) as daq:
-            daq.prepare_acquisition(channel, args.rate, args.nplc, args.duration, args.count)
+            channel = resolve_channel(daq, requested)
+
+            profile = find_capture_profile(profiles, channel) or CaptureProfile(channel)
+            if profile.function.upper() not in ("VOLT", "VOLT:DC"):
+                raise ValueError(f"CH{channel} must use DC voltage for current capture.")
+
+            if args.rate is None:
+                args.rate = profile.rate_hz
+            if args.nplc is None:
+                args.nplc = profile.nplc
+            if args.duration is None:
+                args.duration = profile.duration_s
+                if args.count is None:
+                    args.count = profile.samples_count
+
+            validate(args, parser)
+            voltage_range = profile.range_value
+            shunt_ohm = profile.shunt_ohm
+            autozero = profile.autozero
+            autorange = profile.autorange
+
+            daq.prepare_acquisition(
+                channel,
+                args.nplc, args.rate, args.duration, args.count,
+                voltage_range, autozero, autorange,
+                shunt_ohm
+            )
 
             now = datetime.now()
             timestamp = now.strftime("%Y%m%d_%H%M%S")
-            csv_name = f"daq_measure_{args.channel}_CH{channel}_{timestamp}.csv"
+            csv_name = f"daq_measure_CH{channel}_{timestamp}.csv"
             filename = Path(csv_name)
 
             logger.info(f"CSV file     : {filename}")
@@ -1409,7 +2347,7 @@ def main(argv: list[str] | None = None) -> int:
             requested_interval_s: float = sample_interval_s(args.rate)
             interval_s: float = max(requested_interval_s, daq.aperture_s)
 
-            streamer = BufferStreamer(daq, filename, stop_event, args.count, interval_s)
+            streamer = BufferStreamer(daq, filename, stop_event, args.count, interval_s, shunt_ohm)
             streamer.start()
 
             # Polling with a short join keeps the main thread responsive to Ctrl+C;
@@ -1453,28 +2391,22 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_FAILURE
 
 
-CaptureSnapshot: TypeAlias = tuple[list[tuple[float, float]], CurrentSummary, int, str]
-
-
-# --------------------------------------------------------------------------------------
-# Qt oscilloscope
-# --------------------------------------------------------------------------------------
 def run_oscilloscope(argv: list[str]) -> int:
     from enum import Enum
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QGuiApplication, QColor, QPalette
-    from PySide6.QtGui import QColor
     from PySide6.QtGui import QIcon
-    from PySide6.QtGui import QPalette
     from PySide6.QtWidgets import QFrame
     from PySide6.QtWidgets import QLabel
     from PySide6.QtWidgets import QPushButton
     from qtawesome import icon
     from math import isfinite
-    from pydantic import BaseModel
+    from typing import Self
+    from dataclasses import dataclass
     from pydantic import ConfigDict
     from pydantic import Field
     from pydantic import model_validator
+    from pydantic import with_config
     from collections.abc import Sequence
     from PySide6.QtCore import QLocale
     from PySide6.QtCore import Signal
@@ -1488,22 +2420,37 @@ def run_oscilloscope(argv: list[str]) -> int:
     from PySide6.QtWidgets import QVBoxLayout
     from PySide6.QtWidgets import QWidget
     from pydantic import ValidationError
+    import math
+    from collections.abc import Iterator
+    from pathlib import Path
     from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
     from matplotlib.figure import Figure
     from matplotlib.ticker import MultipleLocator
     from matplotlib.transforms import Transform
+    from typing import ClassVar
     from PySide6.QtWidgets import QButtonGroup
     from collections import deque
     from threading import Event
     from threading import Lock
     from PySide6.QtCore import QThread
     from PySide6.QtCore import QObject
+    from collections.abc import Callable
+    from functools import partial
+    from PySide6.QtWidgets import QDialog
+    from PySide6.QtWidgets import QFileDialog
+    from PySide6.QtWidgets import QFormLayout
+    from PySide6.QtWidgets import QMessageBox
+    from PySide6.QtWidgets import QTabWidget
     import os
     import shutil
+    from datetime import datetime
     from tempfile import NamedTemporaryFile
     from tempfile import TemporaryDirectory
     from PySide6.QtCore import QTimer
-    from PySide6.QtWidgets import QFileDialog
+    import argparse
+    from configparser import Error as ConfigError
+    import logging
+    import sys
     from PySide6.QtGui import QCloseEvent
     from PySide6.QtGui import QFont
     from PySide6.QtGui import QFontDatabase
@@ -1511,9 +2458,17 @@ def run_oscilloscope(argv: list[str]) -> int:
     from PySide6.QtWidgets import QScrollArea
     from matplotlib import get_data_path
 
+
     # --------------------------------------------------------------------------------------
-    # Keithley theme
+    # Theme
     # --------------------------------------------------------------------------------------
+    # System light/dark preference, so the app blends with whichever desktop it launches on.
+    #
+    # Every surface - controls and oscilloscope - follows the system theme, so the app reads as one coherent window
+    # instead of a bright shell wrapped around a permanently dark instrument screen.
+    #
+    # The display just uses a more saturated trace color on light to hold the same visual weight against a bright background that amber holds against a dark one.
+
     class Theme(Enum):
         LIGHT = "light"
         DARK = "dark"
@@ -1633,8 +2588,12 @@ def run_oscilloscope(argv: list[str]) -> int:
 
 
     # --------------------------------------------------------------------------------------
-    # Qt controls
+    # Widgets
     # --------------------------------------------------------------------------------------
+    # Qt controls for the oscilloscope panels.
+    # Three small factories: a label, a button, and a panel frame.
+    # Keep every widget in the UI visually consistent.
+
     theme_controls = controls
 
 
@@ -1711,9 +2670,15 @@ def run_oscilloscope(argv: list[str]) -> int:
 
 
     # --------------------------------------------------------------------------------------
-    # Acquisition settings model
+    # Config
     # --------------------------------------------------------------------------------------
-    class AcquisitionSettings(BaseModel):
+    # The validated, immutable settings handed from the Qt form to the worker.
+    # Per-field constraints catch obvious range errors (enforces cross-field rules):
+    #     * mapped channel, supported voltage range, duration span in duration mode, finite full-scale current
+
+    @with_config(ConfigDict(frozen=True, allow_inf_nan=False))
+    @dataclass
+    class AcquisitionSettings:
         """
         Immutable snapshot of the selected acquisition:
             * 1. A reading count selects SimpleLoop and turns the duration into a preview value; 
@@ -1722,18 +2687,20 @@ def run_oscilloscope(argv: list[str]) -> int:
             *    frequency and aperture back from the instrument once connected.
         """
 
-        model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, allow_inf_nan=False)
-        channel: str
+        ch_address: str
+        channel_label: str
 
-        rate_hz: float = Field(gt=0)
+        voltage_range: float
+        autozero: bool = AUTOZERO
+        autorange: bool = False
+
         nplc: float = Field(ge=MIN_NPLC, le=MAX_NPLC)
+        rate_hz: float = Field(gt=0)
         line_hz: float = Field(gt=0)
 
-        shunt_ohm: float = Field(gt=0)
-        voltage_range: float
-
-        reading_count: int | None = Field(default=None, gt=0)
         duration_s: float = Field(gt=0)
+        samples_count: int | None = Field(default=None, gt=0)
+        shunt_ohm: float = Field(gt=0)
 
         @model_validator(mode="after")
         def validate_measurement(self: Self) -> Self:
@@ -1743,14 +2710,14 @@ def run_oscilloscope(argv: list[str]) -> int:
             The duration must fit the hardware span when a duration drives the capture.
             The range/shunt pairing must produce a finite full-scale current so downstream conversions stay real numbers.
             """
-            if self.channel not in CHANNEL_MAP:
-                raise ValueError(f"Unknown mapped channel: {self.channel}")
+            if not self.ch_address.isascii() or not self.ch_address.isdigit() or int(self.ch_address) <= 0:
+                raise ValueError("Select a discovered scanner input.")
             if self.voltage_range not in VOLTAGE_RANGES_V:
                 raise ValueError(f"Unsupported DC voltage range: {self.voltage_range:g} V")
 
             # The duration span only matters when it drives the capture (no reading count); 
             # The counting loop gets its stop condition from the count instead.
-            if self.reading_count is None and not MIN_DURATION_S <= self.duration_s <= MAX_DURATION_S:
+            if self.samples_count is None and not MIN_DURATION_S <= self.duration_s <= MAX_DURATION_S:
                 raise ValueError(f"DurationLoop requires {MIN_DURATION_S:g} to {MAX_DURATION_S:g} seconds.")
 
             # Full-scale current is derived from range and shunt, so it can only be rejected here.
@@ -1762,8 +2729,14 @@ def run_oscilloscope(argv: list[str]) -> int:
 
 
     # --------------------------------------------------------------------------------------
-    # Measurement settings
+    # Settings
     # --------------------------------------------------------------------------------------
+    # Build the measurement form and convert it to validated run settings.
+    # Qt validators handle numeric editing on each editor.
+    #
+    # The settings model then validates the resulting acquisition as a whole, including the
+    # cross-field rules no single editor can enforce, before the controller can start a run.
+
     def choices(items: Sequence[str], selected: int) -> QComboBox:
         """Create a dropdown preloaded with items and a chosen starting index."""
         control = QComboBox()
@@ -1794,7 +2767,7 @@ def run_oscilloscope(argv: list[str]) -> int:
         return control
 
 
-    def add_field(grid: QGridLayout, row: int, column: int, title: str, control: QWidget) -> None:
+    def add_field(grid: QGridLayout, row: int, column: int, title: str, control: QWidget) :
         """
         Add a muted caption above its editor.
 
@@ -1821,7 +2794,7 @@ def run_oscilloscope(argv: list[str]) -> int:
 
         changed = Signal()
 
-        def __init__(self: Self) -> None:
+        def __init__(self: Self, profiles: tuple[CaptureProfile, ...] = ()):
             super().__init__()
 
             # Panel: bordered card that hosts every control in this widget.
@@ -1846,14 +2819,15 @@ def run_oscilloscope(argv: list[str]) -> int:
             heading.addWidget(self.details_button)
             content.addLayout(heading)
 
-            # Primary controls: channel and time window.
-            self.channels: tuple[str, ...] = tuple(CHANNEL_MAP)
-            channel_labels: list[str] = [f"{name} \u00b7 CH{address}" for name, address in CHANNEL_MAP.items()]
-            channel_index = self.channels.index(DEFAULT_CHANNEL)
-            self.channel = choices(channel_labels, channel_index)
+            # The channel configuration window supplies a real scanner address.
+            self.selected_channel: ChannelReadback | None = None
+
+            self.profiles = profiles
+            self.profile: CaptureProfile | None = None
+            self.channel = label("Choose a scanner input in Channels", muted=True)
 
             window_labels: list[str] = [f"{value} s" for value in TIME_WINDOWS_S]
-            window_index = TIME_WINDOWS_S.index(DEFAULT_TIME_WINDOW_S)
+            window_index = TIME_WINDOWS_S.index(TIME_WINDOW_S)
             self.time_window = choices(window_labels, window_index)
 
             primary = QGridLayout()
@@ -1861,7 +2835,18 @@ def run_oscilloscope(argv: list[str]) -> int:
             primary.setColumnStretch(1, 1)
             primary.setHorizontalSpacing(16)
 
-            add_field(primary, 0, 0, "Mapped channel", self.channel)
+            configured = tuple(profile for profile in profiles if profile.function.upper() in ("VOLT", "VOLT:DC"))
+            self.configured_channels = configured
+
+            titles = [profile.title for profile in configured]
+            picker = choices(titles, -1)
+            picker.setPlaceholderText("Select a configured input")
+
+            self.profile_picker = picker
+            picker.setVisible(bool(configured))
+            primary.addWidget(picker, 2, 0)
+
+            add_field(primary, 0, 0, "Scanner input", self.channel)
             add_field(primary, 0, 1, "Time window", self.time_window)
             content.addLayout(primary)
 
@@ -1869,16 +2854,21 @@ def run_oscilloscope(argv: list[str]) -> int:
             self.details = QWidget()
             self.initialize_details()
             content.addWidget(self.details)
+
             self.details.hide()
             self.details_button.toggled.connect(self.show_details)
+            self.profile_picker.currentIndexChanged.connect(self.choose_profile)
+
+            if self.configured_channels:
+                self.profile_picker.setCurrentIndex(0)
 
             # Any edit feeds the same change signal; the controller does not care which field moved, only that it needs to re-read settings.
-            for control in (self.channel, self.time_window, self.line, self.voltage_range, self.mode):
+            for control in (self.time_window, self.line, self.voltage_range, self.mode):
                 control.currentIndexChanged.connect(self.changed)
             for editor in (self.rate, self.nplc, self.shunt, self.duration, self.count):
                 editor.textChanged.connect(self.changed)
 
-        def initialize_details(self: Self) -> None:
+        def initialize_details(self: Self) :
             """
             Create the advanced editors and show one run limit per trigger mode.
 
@@ -1891,25 +2881,24 @@ def run_oscilloscope(argv: list[str]) -> int:
             slowest: float = 1.0 / (MAX_TRIGGER_DELAY_S + MAX_NPLC / minimum_frequency)
             fastest: float = maximum_frequency / MIN_NPLC
 
-            # Editors. The count editor is set up in place because it carries
-            # its own integer validator rather than the numeric one.
+            # Editors. The count editor is set up in place because it carries its own integer validator rather than the numeric one.
             self.shunt = number(SHUNT_OHM)
-            self.rate = number(DEFAULT_RATE_HZ, slowest, fastest)
-            self.nplc = number(DEFAULT_NPLC, MIN_NPLC, MAX_NPLC)
-            self.duration = number(DEFAULT_DURATION_S, MIN_DURATION_S, MAX_DURATION_S)
+            self.rate = number(RATE_HZ, slowest, fastest)
+            self.nplc = number(NPLC, MIN_NPLC, MAX_NPLC)
+            self.duration = number(DURATION_S, MIN_DURATION_S, MAX_DURATION_S)
 
             mode_labels = ["DurationLoop", "SimpleLoop"]
             self.mode = choices(mode_labels, 0)
 
             line_labels: list[str] = [f"{value} Hz" for value in LINE_FREQUENCIES_HZ]
-            line_index = LINE_FREQUENCIES_HZ.index(DEFAULT_LINE_HZ)
+            line_index = LINE_FREQUENCIES_HZ.index(LINE_HZ)
             self.line = choices(line_labels, line_index)
 
             range_labels: list[str] = [f"{value:g} V" for value in VOLTAGE_RANGES_V]
             range_index = VOLTAGE_RANGES_V.index(RANGE_V)
             self.voltage_range = choices(range_labels, range_index)
 
-            count_text = str(DEFAULT_COUNT)
+            count_text = str(COUNT)
             self.count = QLineEdit(count_text)
             count_validator = QIntValidator(1, 2_147_483_647, self.count)
             count_locale = QLocale.c()
@@ -1955,26 +2944,115 @@ def run_oscilloscope(argv: list[str]) -> int:
             # the extent so the operator can see what the capture will use.
             autozero_text: str = "On" if AUTOZERO else "Off \u00b7 instrument setup"
             autozero_label = label("Autozero", muted=True)
-            autozero_value = label(autozero_text)
+            self.autozero_value = label(autozero_text)
             grid.addWidget(extent, 6, 0, 2, 1)
             grid.addWidget(autozero_label, 6, 1)
-            grid.addWidget(autozero_value, 7, 1)
+            grid.addWidget(self.autozero_value, 7, 1)
             layout.addLayout(grid)
 
             note = label("Settings are applied on Start. The DAQ6510 reads its own line frequency for acquisition.", muted=True)
             note.setWordWrap(True)
             layout.addWidget(note)
 
-        def show_details(self: Self, visible: bool) -> None:
+        def show_details(self: Self, visible: bool) :
             """Toggle the advanced editors and relabel the button to match."""
             text: str = "Hide settings" if visible else "Show settings"
             self.details.setVisible(visible)
             self.details_button.setText(text)
 
-        def channel_name(self: Self) -> str:
-            """Return the label of the selected channel, not its slot address."""
-            index = self.channel.currentIndex()
-            return self.channels[index]
+        def choose_profile(self: Self, index: int):
+            """Fill the capture editors from the selected INI section."""
+            if index < 0:
+                return
+            self.selected_channel = None
+            profile = self.configured_channels[index]
+            self.load_profile(profile)
+
+        def load_profile(self: Self, profile: CaptureProfile):
+            """Load a run's editable values, leaving the persisted INI unchanged."""
+            self.profile = profile
+            self.channel.setText(profile.title)
+
+            autozero_text = "On" if profile.autozero else "Off"
+
+            self.autozero_value.setText(autozero_text)
+            self.rate.setText(f"{profile.rate_hz:g}")
+            self.nplc.setText(f"{profile.nplc:g}")
+            self.shunt.setText(f"{profile.shunt_ohm:g}")
+            self.duration.setText(f"{profile.duration_s:g}")
+
+            count = profile.samples_count
+            self.mode.setCurrentIndex(1 if count is not None else 0)
+            if count is not None:
+                self.count.setText(str(count))
+
+            range_index = VOLTAGE_RANGES_V.index(profile.range_value)
+            self.voltage_range.setCurrentIndex(range_index)
+            self.changed.emit()
+
+        def channel_address(self: Self) -> str:
+            """Return the physical address for a capture or an empty string before selection."""
+            if self.profile is not None:
+                return self.profile.address
+
+            selected = self.selected_channel
+            if selected is None:
+                return ""
+
+            return str(selected.channel.address)
+
+        def select_channel(self: Self, readback: ChannelReadback, line_hz: float):
+            """
+            Import compatible DC-voltage settings into the capture form. A capture
+            on a fresh input starts from scope defaults, including its fixed range.
+            Shunt resistance stays local to the application.
+            """
+            self.selected_channel = readback
+            self.profile = None
+            self.profile_picker.setCurrentIndex(-1)
+            channel = readback.channel
+            address = str(channel.address)
+            profile = find_capture_profile(self.configured_channels, address)
+            if profile is not None:
+                self.load_profile(profile)
+                return
+
+            autozero_text = "On" if AUTOZERO else "Off"
+            self.autozero_value.setText(autozero_text)
+            self.rate.setText(f"{RATE_HZ:g}")
+            self.shunt.setText(f"{SHUNT_OHM:g}")
+            self.duration.setText(f"{DURATION_S:g}")
+            self.mode.setCurrentIndex(0)
+            values = readback.values
+
+            title = f"CH{channel.address}"
+            if values.label:
+                title = f"{values.label} · {title}"
+
+            self.channel.setText(title)
+
+            nplc = NPLC
+            voltage_range = RANGE_V
+
+            if values.function == "VOLT:DC":
+                if values.nplc is not None:
+                    nplc = values.nplc
+
+                read_range = values.range_value
+                if read_range is not None and read_range in VOLTAGE_RANGES_V and not values.autorange:
+                    voltage_range = read_range
+
+            nplc_text = f"{nplc:g}"
+            range_index = VOLTAGE_RANGES_V.index(voltage_range)
+            self.nplc.setText(nplc_text)
+            self.voltage_range.setCurrentIndex(range_index)
+
+            frequency = round(line_hz)
+            if frequency in LINE_FREQUENCIES_HZ:
+                line_index = LINE_FREQUENCIES_HZ.index(frequency)
+                self.line.setCurrentIndex(line_index)
+
+            self.changed.emit()
 
         def window_s(self: Self) -> int:
             """Return the selected display window in seconds."""
@@ -1989,6 +3067,11 @@ def run_oscilloscope(argv: list[str]) -> int:
             In count mode the duration is derived from count and requested rate;
             in duration mode the entered duration is used and the reading count is left unset.
             """
+            selected = self.selected_channel
+            profile = self.profile
+            if selected is None and profile is None:
+                return None
+
             mode_index = self.mode.currentIndex()
             use_count: bool = mode_index == 1
             extent: QLineEdit = self.count if use_count else self.duration
@@ -2008,43 +3091,47 @@ def run_oscilloscope(argv: list[str]) -> int:
             line_index = self.line.currentIndex()
             line_hz: float = LINE_FREQUENCIES_HZ[line_index]
 
-            channel = self.channel_name()
+            ch_address = self.channel_address()
+            ch_label = profile.label if profile is not None else selected.values.label if selected is not None else ""
+            autozero = profile.autozero if profile is not None else AUTOZERO
+            autorange = profile.autorange if profile is not None else False
 
-            reading_count: int | None = None
+            samples_count: int | None = None
             duration_s: float
             extent_text = extent.text()
 
             if use_count:
-                reading_count = int(extent_text)
-                duration_s = reading_count / rate_hz
+                samples_count = int(extent_text)
+                duration_s = samples_count / rate_hz
             else:
                 duration_s = float(extent_text)
 
             # Check the active editors; the model checks settings that depend on each other.
             try:
                 settings = AcquisitionSettings(
-                    channel=channel,
-                    rate_hz=rate_hz, 
-                    line_hz=line_hz,
-                    nplc=nplc,
-                    shunt_ohm=shunt_ohm, 
-                    voltage_range=voltage_range,
-                    reading_count=reading_count,
-                    duration_s=duration_s
+                    ch_address, ch_label,
+                    voltage_range, autozero, autorange,
+                    nplc, rate_hz, line_hz,
+                    duration_s, samples_count, shunt_ohm
                 )
                 return settings
             except ValidationError:
                 return None
 
-        def lock_acquisition_fields(self: Self, locked: bool) -> None:
+        def lock_acquisition_fields(self: Self, locked: bool) :
             """Prevent hardware-setting changes while leaving time-window changes free."""
             self.channel.setDisabled(locked)
+            self.profile_picker.setDisabled(locked)
             self.details.setDisabled(locked)
 
 
     # --------------------------------------------------------------------------------------
     # Waveform
     # --------------------------------------------------------------------------------------
+    # Live current trace plotted against the DAQ6510's relative timestamps.
+    # The widget owns its own plotting surface.
+    # The trace updates and PNG export share one figure rather than duplicating the axis setup.
+
     class Waveform(QWidget):
         """
         Render current in milliamps as a live trace.
@@ -2091,6 +3178,13 @@ def run_oscilloscope(argv: list[str]) -> int:
 
             # Empty trace at construction: update trace function fills it once samples arrive.
             self.trace, = self.axes.plot([], [], color=theme["trace"], linewidth=1.25, zorder=3)
+            self.peaks, = self.axes.plot([], [], color="#c62828", marker="o", markersize=4, linestyle="none", zorder=4)
+            # Anchor the count in the figure footer below the time ticks.
+            self.peak_count = self.axes.annotate(
+                "Peaks: 0", (0, 0), xycoords="axes fraction",
+                xytext=(0, -17), textcoords="offset points", annotation_clip=False,
+                color=theme["text"], fontsize=9, va="top"
+            )
 
             # Placeholder shown while no finite reading exists.
             # The box behind the text uses the plot background so the grid stays hidden underneath.
@@ -2106,7 +3200,12 @@ def run_oscilloscope(argv: list[str]) -> int:
                 fontsize=9, color=theme["text"], backgroundcolor=theme["background"]
             )
 
-        def update_trace(self: Self, points: list[tuple[float, float]], window_s: int, full_scale_ma: float):
+        def update_trace(
+            self: Self,
+            points: list[tuple[float, float]],
+            window_s: int, full_scale_ma: float,
+            peaks: tuple[tuple[float, float], ...] = (), peak_count: int = 0
+        ):
             """
             Plot the latest window without changing the source timestamps.
             Shift timestamps only for display. 
@@ -2122,12 +3221,13 @@ def run_oscilloscope(argv: list[str]) -> int:
             validity: Iterator[bool] = (math.isfinite(current) for _, current in points)
             has_current: bool = any(validity)
             show_placeholder: bool = not has_current
+            latest: float | None = None
 
             self.empty_title.set_visible(show_placeholder)
             self.empty_note.set_visible(show_placeholder)
 
             if has_current:
-                latest: float = points[-1][0]
+                latest = points[-1][0]
 
                 elapsed_s: list[float] = [timestamp - latest for timestamp, _ in points]
                 current_ma: list[float] = [current for _, current in points]
@@ -2146,6 +3246,15 @@ def run_oscilloscope(argv: list[str]) -> int:
                 self.trace.set_data([], [])
                 self.axes.set_ylim(minimum_ma, full_scale_ma)
 
+            visible_peaks: list[tuple[float, float]] = []
+            if latest is not None:
+                visible_peaks = [(timestamp - latest, current) for timestamp, current in peaks if latest - window_s <= timestamp <= latest]
+
+            peak_x = [timestamp for timestamp, _ in visible_peaks]
+            peak_y = [current for _, current in visible_peaks]
+
+            self.peaks.set_data(peak_x, peak_y)
+            self.peak_count.set_text(f"Peaks: {len(visible_peaks):,} visible / {peak_count:,} total")
             self.canvas.draw_idle()
 
         def save_png(self: Self, path: Path):
@@ -2155,8 +3264,14 @@ def run_oscilloscope(argv: list[str]) -> int:
 
 
     # --------------------------------------------------------------------------------------
-    # Calculations and current ranges
+    # Metrics
     # --------------------------------------------------------------------------------------
+    # Show the nominal acquisition figures alongside the current statistics.
+    # The panel has two sections:
+    #    * list the timing and range values implied by the current settings;
+    #    * summarize the measured current;
+    # A toggle lets the operator switch the statistics between the visible window and the full run without re-reading the CSV.
+
     class Formula:
         """
         HTML snippets for the metric captions on the panel.
@@ -2192,7 +3307,7 @@ def run_oscilloscope(argv: list[str]) -> int:
 
         current_ma = SMUKeithleyDAQ6510.voltage_to_current_ma(settings.voltage_range, settings.shunt_ohm)
 
-        count = settings.reading_count
+        count = settings.samples_count
         if count is None:
             count = planned_readings(settings.duration_s, settings.rate_hz)
 
@@ -2333,7 +3448,7 @@ def run_oscilloscope(argv: list[str]) -> int:
             self.maximum = metric(grid, 0, 3, "Maximum", Formula.MAXIMUM)
             content.addLayout(grid)
 
-            self.note = label("No data received. Invalid and over-range readings are excluded.", muted=True)
+            self.note = label("No data received. Invalid and out-of-range readings are excluded.", muted=True)
             self.note.setWordWrap(True)
 
             content.addWidget(self.note)
@@ -2367,11 +3482,12 @@ def run_oscilloscope(argv: list[str]) -> int:
 
 
     # --------------------------------------------------------------------------------------
-    # Qt acquisition worker
+    # Acquisition
     # --------------------------------------------------------------------------------------
-    #* Traces (<RELative, VOLtage>), summary, count, and quality: the 4 values a GUI refresh needs together. 
-    #* Ordered positionally because callers unpack it in one go.
-
+    # Bridge the instrument streamer thread to the Qt display thread.
+    #     * 1. A worker thread owns the VISA session and drives the capture.
+    #     * 2. The GUI thread only ever reads copies of the visible waveform plus
+    #     *    a summary of the full acquisition, so it never blocks on the instrument.
 
     class Acquisition(QThread):
         """
@@ -2408,6 +3524,8 @@ def run_oscilloscope(argv: list[str]) -> int:
 
             self.samples = 0
             self.quality = ""
+            self.peaks: tuple[tuple[float, float], ...] = ()
+            self.peak_count = 0
             self.failure = ""
 
         def run(self: Self):
@@ -2424,16 +3542,16 @@ def run_oscilloscope(argv: list[str]) -> int:
                         return
 
                     settings: AcquisitionSettings = self.settings
-                    channel: str = CHANNEL_MAP[settings.channel]
+                    channel = resolve_channel(daq, settings.ch_address)
 
-                    reading_count: int | None = settings.reading_count
+                    samples_count: int | None = settings.samples_count
                     shunt_ohm: float = settings.shunt_ohm
 
                     daq.prepare_acquisition(
                         channel, 
-                        settings.rate_hz, settings.nplc,
-                        settings.duration_s, reading_count,
-                        settings.voltage_range, 
+                        settings.nplc, settings.rate_hz,
+                        settings.duration_s, samples_count,
+                        settings.voltage_range, settings.autozero, settings.autorange,
                         shunt_ohm
                     )
 
@@ -2449,7 +3567,8 @@ def run_oscilloscope(argv: list[str]) -> int:
 
                     streamer = BufferStreamer(
                         daq, self.path, self.stop_event,
-                        reading_count, interval_s, shunt_ohm,  self.collect
+                        samples_count, interval_s, shunt_ohm,
+                        self.collect
                     )
 
                     # Publish the streamer before signalling connected so a snapshot,
@@ -2485,7 +3604,7 @@ def run_oscilloscope(argv: list[str]) -> int:
                 return
 
             with self.lock:
-                # Keep the deque ordered. A backward timestamp would break the snapshot cutoff and the popleft trim below.
+                # Keep the deque ordered. A backward timestamp would break the snapshot cutoff and the popleft trim.
                 # It is skipped here, but still reaches the CSV via the streamer.
                 for point in points:
                     if not self.points or point[0] >= self.points[-1][0]:
@@ -2502,15 +3621,17 @@ def run_oscilloscope(argv: list[str]) -> int:
                 # Statistics come from the streamer's cumulative counters, not from
                 # the trimmed display deque, so trimming above cannot skew them.
                 self.statistics = streamer.current_statistics.summary()
+                self.peaks = tuple(streamer.recent_peaks)
+                self.peak_count = streamer.peak_count
                 self.samples = streamer.current_statistics.count + streamer.invalid + streamer.overflows
 
                 # Only non-zero counters make it into the note, so a clean run shows an empty string rather than a row of zeros.
                 flags: tuple[tuple[int, str], ...] = (
-                    (streamer.invalid, "invalid"),
-                    (streamer.overflows, "over-range"),
-                    (streamer.lost, "lost"),
-                    (streamer.gaps, "timestamp gaps"),
-                    (streamer.order_errors, "out of order")
+                    (streamer.invalid,      "invalid"),
+                    (streamer.overflows,    "out-of-range"),
+                    (streamer.lost,         "lost"),
+                    (streamer.gaps,         "timestamp gaps"),
+                    (streamer.order_errors, "out-of-order")
                 )
                 warnings: list[str] = [f"{count:,} {name}" for count, name in flags if count]
                 self.quality = " \u00b7 ".join(warnings)
@@ -2523,8 +3644,8 @@ def run_oscilloscope(argv: list[str]) -> int:
             No retained points yields an empty trace; non-finite currents are kept so gaps stay visible in the plot.
 
             The remaining values are the full-run current summary, the count of received readings, and the quality note.
-            The count includes invalid and over-range rows but excludes overwritten readings. 
-            All four are read under one lock so the GUI never mixes different buffer updates.
+            The count includes invalid and out-of-range rows but excludes overwritten readings.
+            Peak markers and the cumulative peak count come from the same buffer update.
             """
             with self.lock:
                 points: list[tuple[float, float]] = []
@@ -2542,13 +3663,591 @@ def run_oscilloscope(argv: list[str]) -> int:
                 statistics = self.statistics
                 samples = self.samples
                 quality = self.quality
+                peaks = self.peaks
+                peak_count = self.peak_count
 
-            return (points, statistics, samples, quality)
+            return (points, statistics, samples, quality, peaks, peak_count)
 
 
     # --------------------------------------------------------------------------------------
-    # Oscilloscope controller
+    # Channels
     # --------------------------------------------------------------------------------------
+    # Configure the DAQ6510 in a separate dialog while acquisition is stopped.
+    #
+    # The dialog handles editor state, user confirmation, and worker lifetime.
+    # The project's channels module owns discovery, address resolution, and verification.
+    # Each worker opens and closes one VISA session.
+
+    class ConfigurationWorker(QThread):
+        """Run a single read or confirmed write and return its result to Qt."""
+
+        def __init__(self: Self, resource: str | None, action: Callable[[SMUKeithleyDAQ6510], object], parent: QDialog):
+            super().__init__(parent)
+
+            self.resource = resource
+            self.action = action
+            self.result: object = None
+            self.failure = ""
+
+        def run(self: Self):
+            """Open a bounded VISA session, run the supplied backend operation, and store its result or failure for the dialog's finished handler."""
+            try:
+                with open_daq(self.resource, CONFIG_TIMEOUT_MS) as daq:
+                    self.result = self.action(daq)
+            except Exception as error:
+                self.failure = str(error)
+
+
+    class ChannelForm(QWidget):
+        """
+        Present settings for one scanner channel.
+
+        The form combines channel identity and measurement-function controls with:
+            * optional range, autorange, integration-time, and temperature-sensor fields.
+        For an existing channel, it displays read-back values and instrument-side details such as:
+            * relay state, timing, filtering, and autozero.
+        Blank optional values preserve **the device setting where supported**, and **settings are not copied across measurement functions**.
+
+        Only controls applicable to the selected function and sensor are enabled.
+        """
+
+        def __init__(self: Self):
+            super().__init__()
+            layout = QFormLayout(self)
+
+            # A channel can be configured from scratch.
+            # Blank optional fields retain the device's setting for the chosen measurement function.
+            self.channel = QComboBox()
+            self.name = QLineEdit()
+            self.function = QComboBox()
+
+            self.measurement_range = QLineEdit()
+            self.measurement_range.setPlaceholderText("Keep hardware setting")
+
+            self.nplc = QLineEdit()
+            self.nplc.setPlaceholderText("Keep hardware setting")
+
+            self.autorange = QComboBox()
+            self.sensor = QComboBox()
+            self.thermocouple = QComboBox()
+
+            layout.addRow("Scanner input", self.channel)
+            layout.addRow("Channel label", self.name)
+            layout.addRow("Measurement function", self.function)
+            layout.addRow("Manual range", self.measurement_range)
+            layout.addRow("Autorange", self.autorange)
+            layout.addRow("Integration (NPLC)", self.nplc)
+            layout.addRow("Temperature sensor", self.sensor)
+            layout.addRow("Thermocouple type", self.thermocouple)
+
+            # Readback covers the settings that can explain slow or unexpected readings.
+            # These belong to the instrument, including relay state.
+            self.details = label("", muted=True)
+            self.details.setWordWrap(True)
+            layout.addRow(self.details)
+            self.readback: ChannelReadback | None = None
+
+            self.function.currentTextChanged.connect(self.update_function)
+            self.autorange.currentIndexChanged.connect(self.update_fields)
+            self.sensor.currentTextChanged.connect(self.update_fields)
+
+        def show_readback(self: Self, readback: ChannelReadback):
+            """Replace stale edits with values read from the selected input."""
+            self.readback = readback
+            values = readback.values
+            self.name.setText(values.label)
+
+            blocked = self.function.blockSignals(True)
+
+            self.function.clear()
+            functions = readback.channel.functions
+            if values.function not in functions:
+                self.function.addItem(values.function)
+
+            self.function.addItems(functions)
+            self.function.setCurrentText(values.function)
+            self.function.blockSignals(blocked)
+            self.update_function()
+
+            details = f"Relay {readback.relay_state} · Channel delay {readback.delay_s} s"
+
+            if readback.aperture_s:
+                timing = f"Aperture {readback.aperture_s} s · Auto delay {readback.automatic_delay}"
+                filtering = f"Filter {readback.filter_state} · {readback.filter_count} readings · {readback.filter_type}"
+                details = "\n".join((details, timing, filtering))
+
+            if readback.detector_bw_hz:
+                timing = f"Detector Bw {readback.detector_bw_hz} Hz · Auto delay {readback.automatic_delay}"
+                details = f"{details}\n{timing}"
+
+            if readback.autozero:
+                details = f"{details}\nAutozero {readback.autozero}"
+
+            self.details.setText(details)
+
+        def update_function(self: Self):
+            """
+            Load values for the original function or clear optional fields when selecting a different function.
+            Values from DC volts are never copied into a current, resistance, or temperature configuration.
+            """
+            if self.readback is None:
+                return
+
+            values = self.readback.values
+            same_function = self.function.currentText() == values.function
+
+            range_value = values.range_value if same_function else None
+            autorange = values.autorange if same_function else None
+            nplc = values.nplc if same_function else None
+
+            # Seed a fresh DC-voltage setup with the capture defaults.
+            # Existing measurement settings always come from readback.
+            if values.function in ("", "NONE") and self.function.currentText() == "VOLT:DC":
+                range_value = RANGE_V
+                nplc = NPLC
+                autorange = False
+
+            sensor = values.sensor if same_function else None
+            thermocouple = values.thermocouple if same_function else None
+
+            range_text = "" if range_value is None else str(range_value)
+            nplc_text = "" if nplc is None else str(nplc)
+
+            self.measurement_range.setText(range_text)
+            self.nplc.setText(nplc_text)
+
+            self.autorange.clear()
+            self.autorange.addItem("Keep hardware setting")
+            self.autorange.addItem("On", True)
+            self.autorange.addItem("Off", False)
+
+            autorange_index = 0
+            if autorange is not None:
+                autorange_index = 1 if autorange else 2
+            self.autorange.setCurrentIndex(autorange_index)
+
+            self.sensor.clear()
+            self.sensor.addItems(("", *TEMPERATURE_SENSORS))
+
+            sensor_text = sensor or ""
+            self.sensor.setCurrentText(sensor_text)
+
+            self.thermocouple.clear()
+            self.thermocouple.addItems(("", *THERMOCOUPLE_TYPES))
+            thermocouple_text = thermocouple or ""
+            self.thermocouple.setCurrentText(thermocouple_text)
+            self.update_fields()
+
+        def update_fields(self: Self):
+            """Enable only fields applicable to the selected function and sensor."""
+            function = self.function.currentText()
+
+            supported = self.readback is not None and function in self.readback.channel.functions
+            temperature = supported and function == "TEMP"
+
+            ranged = supported and not temperature
+
+            manual_range = ranged and self.autorange.currentData() is not True
+            thermocouple = temperature and self.sensor.currentText() == "TC"
+
+            integration = supported and function not in AC_FUNCTIONS
+
+            self.autorange.setEnabled(ranged)
+            self.measurement_range.setEnabled(manual_range)
+            self.nplc.setEnabled(integration)
+            self.sensor.setEnabled(temperature)
+            self.thermocouple.setEnabled(thermocouple)
+
+        def edited_values(self: Self) -> ChannelValues:
+            """Collect form values for validation before a preview can be shown."""
+            name = self.name.text()
+            function = self.function.currentText()
+
+            range_text = self.measurement_range.text().strip()
+            range_value = float(range_text) if range_text and self.measurement_range.isEnabled() else None
+
+            autorange = self.autorange.currentData()
+
+            nplc_text = self.nplc.text().strip()
+            nplc = float(nplc_text) if nplc_text and self.nplc.isEnabled() else None
+
+            sensor = self.sensor.currentText() or None
+            thermocouple = self.thermocouple.currentText() or None
+
+            return ChannelValues(name, function, range_value, autorange, nplc, sensor, thermocouple)
+
+
+    class ChannelConfiguration(QDialog):
+        """
+        Configure DAQ6510 scanner channels through the instrument's SCPI interface.
+
+        The dialog discovers available scanner slots, presents each channel's current:
+            * HW state, and lets the user edit its name, measurement function, range, integration time, and temperature sensor settings.
+
+        Edited values are converted into explicit SCPI commands and applied only after validation and user preview.
+        """
+
+        def __init__(self: Self, resource: str | None, parent: QWidget):
+            super().__init__(parent)
+            self.setWindowTitle("Channel configuration | Keithley DAQ6510")
+            self.resize(800, 600)
+
+            self.worker: ConfigurationWorker | None = None
+            self.on_result: Callable[[object], None] | None = None
+            self.state: ScannerState | None = None
+            self.readings: dict[int, ChannelReadback] = {}
+            self.selected: ChannelReadback | None = None
+
+            # Keep the connection entry usable even when the instrument is absent.
+            content = QVBoxLayout(self)
+            connection = QHBoxLayout()
+            self.resource = QLineEdit()
+            if resource:
+                self.resource.setText(resource)
+
+            self.resource.setPlaceholderText("Enter a VISA address or let the app automatically search for connected USB instruments.")
+            self.discover = button("Read hardware", "mdi6.refresh", primary=True)
+
+            connection.addWidget(self.resource)
+            connection.addWidget(self.discover)
+            content.addLayout(connection)
+
+            self.hardware = label("", muted=True)
+            self.hardware.setWordWrap(True)
+            content.addWidget(self.hardware)
+
+            # Scan replacement gets its own tab and confirmation. Editing one
+            # channel never replaces the running instrument's scan list.
+            self.tabs = QTabWidget()
+            self.form = ChannelForm()
+            self.tabs.addTab(self.form, "Channel")
+
+            scan = QWidget()
+            scan_layout = QFormLayout(scan)
+            self.scan_list = QLineEdit()
+            self.scan_count = QLineEdit()
+            self.scan_info = label("", muted=True)
+            self.scan_info.setWordWrap(True)
+
+            self.apply_scan = button("Review scan changes", "mdi6.format-list-checks")
+            scan_layout.addRow("Ordered channels", self.scan_list)
+            scan_layout.addRow("Scan count (0 = continuous)", self.scan_count)
+            scan_layout.addRow(self.scan_info)
+            scan_layout.addRow(self.apply_scan)
+
+            self.tabs.addTab(scan, "Scan")
+            content.addWidget(self.tabs)
+
+            self.status = label("Read hardware to discover the two scanner slots.", muted=True)
+            self.status.setWordWrap(True)
+            content.addWidget(self.status)
+
+            actions = QHBoxLayout()
+
+            self.save = button("Save INI snapshot", "mdi6.content-save-outline")
+            self.apply = button("Review channel changes", "mdi6.cog-outline")
+            self.use_channel = button("Use for acquisition", "mdi6.waveform")
+
+            for control in (self.save, self.apply, self.use_channel):
+                actions.addWidget(control)
+
+            content.addLayout(actions)
+
+            self.discover.clicked.connect(self.discover_hardware)
+            self.form.channel.currentIndexChanged.connect(self.read_selected)
+            self.tabs.currentChanged.connect(self.update_controls)
+            self.apply.clicked.connect(self.preview_channel)
+            self.apply_scan.clicked.connect(self.preview_scan)
+            self.use_channel.clicked.connect(self.choose_channel)
+            self.save.clicked.connect(self.save_snapshot)
+            self.resource.textEdited.connect(self.invalidate)
+            self.update_controls()
+
+        def update_controls(self: Self):
+            """
+            Gate connection controls on worker ownership and edit controls on readback.
+            The scope handoff also requires a DC-voltage-capable input.
+            """
+            ready = self.worker is None
+            have_state = ready and self.state is not None
+            readback = self.form.readback
+            have_channel = ready and readback is not None
+
+            channel_tab = self.tabs.currentIndex() == 0
+            self.resource.setEnabled(ready)
+            self.discover.setEnabled(ready)
+            self.tabs.setEnabled(have_state)
+
+            for editor in (self.form.name, self.form.function):
+                editor.setEnabled(have_channel)
+
+            self.apply.setEnabled(have_channel and channel_tab)
+            self.apply_scan.setEnabled(have_state)
+
+            self.save.setEnabled(have_state)
+            usable = ready and readback is not None and readback.channel.supports_voltage_capture()
+            self.use_channel.setEnabled(usable and channel_tab)
+
+        def invalidate(self: Self):
+            """Discard stale readback when the operator chooses a different VISA target."""
+            self.state = None
+            self.form.readback = None
+
+            self.readings.clear()
+            self.hardware.clear()
+
+            self.status.setText("Read hardware at the selected VISA address.")
+            self.update_controls()
+
+        def start_task(self: Self, resource: str | None, action: Callable[[SMUKeithleyDAQ6510], object], on_result: Callable[[object], None], message: str):
+            """
+            Register the worker and its completion callback before the thread starts.
+            While it owns the VISA session, the operator cannot begin another operation or close the dialog.
+            """
+            if self.worker is not None:
+                return
+
+            worker = ConfigurationWorker(resource, action, self)
+            self.worker = worker
+            self.on_result = on_result
+            self.status.setText(message)
+
+            worker.finished.connect(self.finish_task)
+            self.update_controls()
+            worker.start()
+
+        def finish_task(self: Self):
+            """Display a result on the GUI thread after the session has closed."""
+            worker = self.worker
+            callback = self.on_result
+            if worker is None:
+                return
+
+            self.worker = None
+            self.on_result = None
+
+            if worker.failure:
+                self.status.setText(worker.failure)
+                self.discover.setText("Read hardware")
+
+            elif callback is not None:
+                callback(worker.result)
+
+            worker.deleteLater()
+            self.update_controls()
+
+        def discover_hardware(self: Self):
+            """Refresh inventory, routing, and scan metadata from the selected resource."""
+            self.invalidate()
+            resource = self.resource.text().strip() or None
+            self.start_task(resource, read_scanner, self.show_scanner, "Reading scanner slots and scan setup…")
+
+        def show_scanner(self: Self, result: object):
+            """Populate the channel picker using the reported inputs in slot order."""
+            if not isinstance(result, ScannerState):
+                return
+
+            self.state = result
+            metadata = f"{result.identity} · {result.line_hz:g} Hz · {result.terminals} terminals"
+            summary = "\n".join((metadata, *result.modules))
+            self.hardware.setText(summary)
+
+            picker = self.form.channel
+            previous = picker.currentData()
+            blocked = picker.blockSignals(True)
+
+            picker.clear()
+            for channel in result.inputs:
+                picker.addItem(channel.title, channel.address)
+
+            if previous is not None:
+                index = picker.findData(previous)
+                if index >= 0:
+                    picker.setCurrentIndex(index)
+            picker.blockSignals(blocked)
+
+            self.show_scan(result)
+
+            if result.inputs:
+                self.read_selected()
+            else:
+                self.status.setText("No supported physical scanner inputs were found.")
+
+        def show_scan(self: Self, state: ScannerState):
+            """Show the scan list and runtime counters returned by the instrument."""
+            self.scan_list.setText(state.scan_list)
+
+            scan_count = str(state.scan_count)
+            self.scan_count.setText(scan_count)
+
+            details = f"{state.scan_steps} steps · {state.scan_state}\n{state.buffer}: {state.buffered:,} readings"
+            self.scan_info.setText(details)
+
+        def read_selected(self: Self):
+            """
+            Pass the picker's physical address to the backend for live readback.
+            Clear the old form data first so it cannot be applied to this input.
+            """
+            state = self.state
+            address = self.form.channel.currentData()
+            if state is None or not isinstance(address, int):
+                return
+
+            self.form.readback = None
+            self.form.details.clear()
+
+            resource = state.resource
+            action = partial(read_discovered_channel, state, address)
+            status = f"Reading CH{address}…"
+            self.start_task(resource, action, self.show_channel, status)
+
+        def show_channel(self: Self, result: object):
+            """
+            Refresh the editor from the returned settings and cache the result for INI export.
+            A changed label updates the existing picker entry.
+            """
+            if not isinstance(result, ChannelReadback):
+                return
+
+            channel = result.channel
+            self.readings[channel.address] = result
+            name = result.values.label
+            state = self.state
+
+            if state is not None and name != channel.label:
+                updated_state = state.with_channel_label(channel, name)
+                self.state = updated_state
+                updated = updated_state.input_at(channel.address)
+
+                picker = self.form.channel
+                index = picker.findData(channel.address)
+                picker.setItemText(index, updated.title)
+
+            self.form.show_readback(result)
+            self.status.setText("Channel settings read from the DAQ6510.")
+
+        def confirm(self: Self, title: str, commands: tuple[str, ...]) -> bool:
+            """Show the exact commands and default to keeping the current settings."""
+            if not commands:
+                self.status.setText("No settings changed.")
+                return False
+
+            prompt = QMessageBox(self)
+            prompt.setWindowTitle(title)
+            prompt.setTextFormat(Qt.TextFormat.PlainText)
+            details = "\n".join(commands)
+
+            prompt.setText(f"Send these SCPI commands to the DAQ6510?\n\n{details}")
+            prompt.setInformativeText("Each accepted command takes effect immediately.")
+
+            prompt.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel)
+            prompt.setDefaultButton(QMessageBox.StandardButton.Cancel)
+            return prompt.exec() == QMessageBox.StandardButton.Yes
+
+        def preview_channel(self: Self):
+            """
+            Preview the backend's channel commands and send the approved plan to the worker.
+            The old readback is removed until the worker returns fresh values, including when a write fails partway through.
+            """
+            state = self.state
+            before = self.form.readback
+
+            if state is None or before is None:
+                return
+
+            try:
+                values = self.form.edited_values()
+                commands = channel_commands(before, values, state.line_hz)
+            except ValueError as error:
+                self.status.setText(str(error))
+                return
+
+            if not self.confirm("Apply channel configuration", commands):
+                return
+
+            address = before.channel.address
+            self.form.readback = None
+            self.readings.pop(address, None)
+
+            resource = state.resource
+            action = partial(apply_channel_configuration, state, before, values, commands)
+            status = "Applying channel settings and reading them back…"
+            self.start_task(resource, action, self.show_channel, status)
+
+        def preview_scan(self: Self):
+            """
+            Ask for explicit confirmation of scan edits.
+            Clear the old scan snapshot so the controls wait for the backend's refreshed readback.
+            """
+            state = self.state
+            if state is None:
+                return
+
+            try:
+                count = int(self.scan_count.text())
+                text = self.scan_list.text().strip()
+                commands = scan_commands(state, text, count)
+
+            except ValueError as error:
+                self.status.setText(str(error))
+                return
+
+            if not self.confirm("Apply scan configuration", commands):
+                return
+
+            self.state = None
+            resource = state.resource
+            action = partial(apply_scan_configuration, state, text, count, commands)
+            status = "Applying scan settings and reading them back…"
+            self.start_task(resource, action, self.show_scanner, status)
+
+        def save_snapshot(self: Self):
+            """Save discovered inputs and the settings read for visited channels."""
+            state = self.state
+            if state is None:
+                return
+
+            default_path = Path(CHANNEL_CONFIG_PATH).resolve()
+            directory = default_path.parent
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+            except OSError as error:
+                self.status.setText(str(error))
+                return
+
+            suggested_path = str(default_path)
+            filename, _ = QFileDialog.getSaveFileName(self, "Save hardware snapshot", suggested_path, "INI files (*.ini)")
+            if not filename:
+                return
+
+            path = Path(filename)
+            readings = tuple(self.readings.values())
+
+            try:
+                save_scanner(path, state, readings)
+                self.status.setText(f"Saved {path.name}.")
+            except (OSError, ValueError) as error:
+                self.status.setText(str(error))
+
+        def choose_channel(self: Self):
+            """Give the current oscilloscope the selected physical input and verified values."""
+            self.selected = self.form.readback
+            self.accept()
+
+        def reject(self: Self):
+            """Keep the dialog alive until its VISA worker has released the session."""
+            if self.worker is None:
+                super().reject()
+
+
+    # --------------------------------------------------------------------------------------
+    # Controller
+    # --------------------------------------------------------------------------------------
+    # Coordinate acquisition and display on the Qt event thread.
+    #
+    # Control handlers start and stop workers, select recording destinations, and refresh the view.
+    # VISA communication and capture writes happen in the worker.
+
     def copy_capture(source: Path, target: Path):
         """
         Publish a completed CSV without leaving a partial destination file.
@@ -2637,12 +4336,16 @@ def run_oscilloscope(argv: list[str]) -> int:
             line_hz: float | None = self.actual_line_hz if self.active() else None
             self.view.metrics.show_nominal(self.configuration, line_hz)
 
-            channel = self.view.settings.channel_name()
+            settings = self.configuration
             if self.capture and self.capture.samples:
-                channel = self.capture.settings.channel
+                settings = self.capture.settings
 
-            channel_address: str = CHANNEL_MAP[channel]
-            channel_text = f"{channel} \u00b7 CH{channel_address}"
+            channel_text = ""
+            if settings is not None:
+                channel_text = f"CH{settings.ch_address}"
+                if settings.channel_label:
+                    channel_text = f"{settings.channel_label} · {channel_text}"
+
             self.view.channel.setText(channel_text)
 
             self.render()
@@ -2680,6 +4383,8 @@ def run_oscilloscope(argv: list[str]) -> int:
             self.view.record.setText(record_text)
             self.view.csv.setEnabled(can_export)
             self.view.png.setEnabled(can_save_png)
+
+            self.view.channels.setEnabled(not active)
             self.view.settings.lock_acquisition_fields(active)
 
         def start(self: Self):
@@ -2728,6 +4433,7 @@ def run_oscilloscope(argv: list[str]) -> int:
 
             self.actual_line_hz = line_hz
             self.view.set_status("Acquiring", "mdi6.lan-connect", resource, color=controls()["active"])
+
             message = f"Instrument line frequency {line_hz:g} Hz. Pause freezes the display. Stop ends acquisition."
             self.view.message.setText(message)
             self.update_settings()
@@ -2765,6 +4471,8 @@ def run_oscilloscope(argv: list[str]) -> int:
             full: CurrentSummary
             samples: int
             quality: str
+            peaks: tuple[tuple[float, float], ...] = ()
+            peak_count = 0
 
             if capture is not None:
                 # Pause holds the last refresh while the worker keeps writing the CSV.
@@ -2772,7 +4480,7 @@ def run_oscilloscope(argv: list[str]) -> int:
                 if snapshot is None or not self.paused:
                     snapshot = capture.snapshot(window_s)
                     self.cached_display = snapshot
-                points, full, samples, quality = snapshot
+                points, full, samples, quality, peaks, peak_count = snapshot
             else:
                 points = []
                 statistics = CurrentStatistics()
@@ -2783,6 +4491,7 @@ def run_oscilloscope(argv: list[str]) -> int:
             settings: AcquisitionSettings | None = self.configuration
             if samples and capture is not None:
                 settings = capture.settings
+
             voltage: float = RANGE_V
             shunt: float = SHUNT_OHM
             if settings is not None:
@@ -2792,7 +4501,7 @@ def run_oscilloscope(argv: list[str]) -> int:
             full_scale_ma = SMUKeithleyDAQ6510.voltage_to_current_ma(voltage, shunt)
             draw: tuple[int, int, float] = (samples, window_s, full_scale_ma)
             if draw != self.last_draw:
-                self.view.waveform.update_trace(points, window_s, full_scale_ma)
+                self.view.waveform.update_trace(points, window_s, full_scale_ma, peaks, peak_count)
                 self.last_draw = draw
 
             values: CurrentSummary
@@ -2801,6 +4510,7 @@ def run_oscilloscope(argv: list[str]) -> int:
                 values = CurrentStatistics.from_currents(currents)
             else:
                 values = full
+
             self.view.metrics.show_current(values)
 
             if samples:
@@ -2808,16 +4518,15 @@ def run_oscilloscope(argv: list[str]) -> int:
                 if quality:
                     note = f"{note} \u00b7 {quality}"
             else:
-                note = "No data received. Invalid and over-range readings are excluded."
+                note = "No data received. Invalid and out-of-range readings are excluded."
             self.view.metrics.note.setText(note)
             self.update_controls()
 
         def finished(self: Self):
-            """Finish recording and expose the captured data after the worker exits.
-
-            Use the final snapshot even when the display was paused. Save any
-            requested recording once the source CSV is closed, restore the form,
-            and finish a window close that was deferred during acquisition.
+            """
+            Finish recording and expose the captured data after the worker exits.
+            Use the final snapshot even when the display was paused.
+            Save any requested recording once the source CSV is closed, restore the form, and finish a window close that was deferred during acquisition.
             """
             self.running = False
             self.timer.stop()
@@ -2835,6 +4544,7 @@ def run_oscilloscope(argv: list[str]) -> int:
                 detail: str = capture.failure
                 lines = detail.splitlines()
                 summary: str = lines[0]
+
                 self.view.set_status("Disconnected", "mdi6.lan-disconnect", detail, color=KEITHLEY_RED)
                 self.view.message.setText(summary)
                 self.view.message.setToolTip(detail)
@@ -2842,6 +4552,7 @@ def run_oscilloscope(argv: list[str]) -> int:
                 stopped = capture.stop_event.is_set()
                 status: str = "Stopped" if stopped else "Complete"
                 message: str = "Acquisition stopped." if stopped else "Acquisition complete."
+
                 self.view.set_status(status, "mdi6.check-circle-outline", color=controls()["active"])
                 self.view.message.setText(message)
 
@@ -2849,10 +4560,12 @@ def run_oscilloscope(argv: list[str]) -> int:
                 if capture.path == self.recording:
                     message = f"Saved {self.recording.name}"
                     destination_text = str(self.recording)
+
                     self.view.message.setText(message)
                     self.view.message.setToolTip(destination_text)
                 else:
                     self.save_csv(self.recording)
+
             self.recording = None
             self.update_settings()
             if self.closing:
@@ -2862,9 +4575,8 @@ def run_oscilloscope(argv: list[str]) -> int:
             """Suggest a capture filename from its channel and the current time."""
             now = datetime.now()
             timestamp = now.strftime("%Y%m%d_%H%M%S")
-            channel_address: str = CHANNEL_MAP[channel]
+            filename = f"daq_measure_CH{channel}_{timestamp}.{suffix}"
 
-            filename = f"daq_measure_{channel}_CH{channel_address}_{timestamp}.{suffix}"
             file_type = suffix.upper()
             file_filter = f"{file_type} (*.{suffix})"
 
@@ -2885,18 +4597,19 @@ def run_oscilloscope(argv: list[str]) -> int:
         def record(self: Self):
             """Select a permanent CSV destination for a new or ongoing run.
 
-            A new recording goes directly to the selected file. An ongoing run
-            keeps its open CSV and exports it when the worker finishes, so the
-            recording includes readings captured before Record was clicked.
+            A new recording goes directly to the selected file.
+            An ongoing run keeps its open CSV and exports it when the worker finishes:
+                * the recording includes readings captured before Record was clicked.
             """
             capture: Acquisition | None = self.capture
+
             was_active = self.active()
             if was_active and capture is not None:
-                channel: str = capture.settings.channel
+                channel: str = capture.settings.ch_address
             else:
-                channel = self.view.settings.channel_name()
-            destination = self.choose_path("Record acquisition to CSV", "csv", channel)
+                channel = self.view.settings.channel_address()
 
+            destination = self.choose_path("Record acquisition to CSV", "csv", channel)
             if destination is None:
                 return
 
@@ -2918,15 +4631,19 @@ def run_oscilloscope(argv: list[str]) -> int:
             capture: Acquisition | None = self.capture
             if capture is None:
                 return
+
             try:
                 source = capture.path.resolve()
                 target = destination.resolve()
                 if source != target:
                     copy_capture(source, target)
+
                 message = f"Saved {destination.name}"
                 destination_text = str(destination)
+
                 self.view.message.setText(message)
                 self.view.message.setToolTip(destination_text)
+
             except OSError as error:
                 message = f"Could not save CSV. {error}"
                 self.view.message.setText(message)
@@ -2937,7 +4654,7 @@ def run_oscilloscope(argv: list[str]) -> int:
             if capture is None:
                 return
 
-            channel: str = capture.settings.channel
+            channel: str = capture.settings.ch_address
             destination = self.choose_path("Export acquisition CSV", "csv", channel)
             if destination is not None:
                 self.save_csv(destination)
@@ -2948,7 +4665,7 @@ def run_oscilloscope(argv: list[str]) -> int:
             if capture is None:
                 return
 
-            channel: str = capture.settings.channel
+            channel: str = capture.settings.ch_address
             destination = self.choose_path("Save waveform image", "png", channel)
             if destination is not None:
                 try:
@@ -2971,8 +4688,10 @@ def run_oscilloscope(argv: list[str]) -> int:
 
 
     # --------------------------------------------------------------------------------------
-    # Oscilloscope window
+    # Window
     # --------------------------------------------------------------------------------------
+    # Compose and launch the oscilloscope.
+
     def configure_appearance(app: QApplication):
         """
         Apply the Fusion style, the DejaVu type, and the theme palette.
@@ -3032,7 +4751,9 @@ def run_oscilloscope(argv: list[str]) -> int:
 
             header = self.header()
             content.addLayout(header)
-            self.settings = Settings()
+            config_path = Path(CHANNEL_CONFIG_PATH)
+            profiles = load_capture_profiles(config_path)
+            self.settings = Settings(profiles)
             content.addWidget(self.settings)
 
             graph_heading = QHBoxLayout()
@@ -3049,7 +4770,7 @@ def run_oscilloscope(argv: list[str]) -> int:
             actions = self.action_bar()
             content.addLayout(actions)
 
-            self.message = label("Start to connect to the DAQ6510. Record saves an acquisition to CSV.", muted=True)
+            self.message = label("Open Channels to discover and select an input on the DAQ6510.", muted=True)
             self.message.setWordWrap(True)
             content.addWidget(self.message)
 
@@ -3058,6 +4779,25 @@ def run_oscilloscope(argv: list[str]) -> int:
             content.addStretch()
             # The controller connects signals to controls only after every control exists.
             self.controller = ScopeController(self, resource)
+            self.channels.clicked.connect(self.configure_channels)
+
+        def configure_channels(self: Self):
+            """Keep instrument configuration separate from the acquisition worker."""
+            if self.controller.active():
+                return
+
+            dialog = ChannelConfiguration(self.controller.resource, self)
+            dialog.exec()
+
+            selected = dialog.selected
+            state = dialog.state
+
+            if selected is not None and state is not None:
+                self.controller.resource = state.resource
+                self.settings.select_channel(selected, state.line_hz)
+                self.message.setText("Capture uses the scope's DC voltage range, NPLC, and local shunt value.")
+
+            dialog.deleteLater()
 
         def header(self: Self) -> QHBoxLayout:
             """
@@ -3091,6 +4831,9 @@ def run_oscilloscope(argv: list[str]) -> int:
 
             # Push the status group to the far right.
             heading.addStretch()
+
+            self.channels = button("Channels", "mdi6.cog-outline")
+            heading.addWidget(self.channels)
 
             # Status group: icon and text kept vertically centered on the row.
             self.status_icon = QLabel()
@@ -3201,7 +4944,13 @@ def run_oscilloscope(argv: list[str]) -> int:
         # widgets read the palette once at construction and will not repaint on a later change.
         configure_appearance(app)
 
-        window = ScopeWindow(resource)
+        try:
+            window = ScopeWindow(resource)
+        except (OSError, ValueError, ConfigError) as error:
+            message = str(error)
+            logging.error(message)
+            QMessageBox.critical(None, "Channel settings", message)
+            return 2
         window.show()
 
         exit_code = app.exec()
@@ -3212,7 +4961,7 @@ def run_oscilloscope(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["--ui"]:
+    if sys.argv[1:2] == ["--gui"]:
         arguments = sys.argv[2:]
         exit_code = run_oscilloscope(arguments)
         sys.exit(exit_code)
