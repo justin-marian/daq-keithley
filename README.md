@@ -7,19 +7,47 @@ Streams DC voltage across an external shunt, displays current in mA, and saves r
 > [!WARNING]
 > Before wiring, follow Keithley's safety precautions for the DAQ6510 and observe the ratings of the installed switching module. [DAQ6510 Quick Start Guide](https://www.tek.com/en/manual/digital-multimeter/model-daq6510-data-acquisition-and-multimeter-system-quick-start-guide-keithley-daq6510)
 
-## Install on Windows
+## Install on Windows / Linux / macOS
 
-Use **Python $\gt$ 3.12** and Git with SHA-256 support. Install a VISA backend for the instrument. [Keithley I/O Layer](https://www.tek.com/en/support/software/application/850c10)
+Use **Python 3.12 or later** and Git with SHA-256 support. Install a VISA backend for the instrument: [Keithley I/O Layer](https://www.tek.com/en/support/software/application/850c10) (Windows) or NI-VISA / `pyvisa-py` (Linux).
 
-If `uv` is missing, install it with WinGet and reopen PowerShell.
+### Windows (PowerShell)
+
+If `uv` is missing, install it with WinGet and reopen PowerShell:
 
 ```powershell
 winget install --id=astral-sh.uv -e
 ```
 
+Clone the repository, verify integrity, and sync dependencies:
+
 ```powershell
 git clone https://github.com/justin-marian/daq-keithley.git
 cd daq-keithley
+# Check file integrity objects
+git fsck --full     # verify Git objects
+git rev-parse HEAD  # check last commit hash to verify against the latest commit
+# Install locked dependencies from uv.lock
+uv sync
+```
+
+### Linux / macOS (Bash)
+
+If `uv` is missing, install it via the official installer and reload your shell:
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+Clone the repository, verify integrity, and sync dependencies:
+
+```bash
+git clone https://github.com/justin-marian/daq-keithley.git
+cd daq-keithley
+# Check file integrity objects
+git fsck --full     # verify Git objects
+git rev-parse HEAD  # check last commit hash to verify against the latest commit
+# Install locked dependencies from uv.lock
 uv sync
 ```
 
@@ -33,8 +61,8 @@ uv run python -m daq_keithley --gui
 | :-: | --- |
 | Discover and configure channels | <ul><li>Open **Channels → Read HW** to discover inputs on the installed scanner cards.</li><li>Select an input to read its label, measurement function, range, NPLC, and applicable sensor settings.</li><li>Use **Review channel changes** to preview and confirm edits.</li><li>Use the **Scan** tab to replace the ordered scan list or change the scan count.</li></ul> |
 | Start acquisition | <ul><li>Choose **Use for acquisition**.</li><li>Set the DAQ6510 to **REAR** terminals, confirm the shunt resistance, and choose **Start**.</li><li>The GUI applies its 1-channel DC settings and loads its timed trigger model. It preserves channel labels and other channels' measurement settings.</li></ul> |
-| Save an `.ini` snapshot | <ul><li>Choose **Save INI snapshot** to export discovered inputs, scan metadata, and settings read for each visited input.</li><li>The default path is `src/daq_keithley/config/chs_config_daq6510.ini`. [Channel configuration](src/daq_keithley/config/chs_config_daq6510.ini)</li></ul> |
-| Add channel notes | <ul><li>For inline notes, write between the triple quotes in `about_ch`. Indent each line, including the closing quotes.</li><li>For longer notes with left-aligned text, equations, or tables, point `details_ch` to a Markdown or LaTeX file.</li><li>Use a path relative to the INI or an absolute path.</li><li>Refreshing the INI preserves the notes and the linked file reference.</li></ul> |
+| Save an `.ini` snapshot | <ul><li>Choose **Save INI snapshot** to export discovered inputs, scan metadata, and settings read for each visited input.</li><li>The default path is `src/daq_keithley/config/chs_config_daq6510.ini`. [Generic INI template](src/daq_keithley/config/chs_config_daq6510.example.ini)</li></ul> |
+| Add channel notes | <ul><li>For inline notes, write between the triple quotes in `about_ch`. Indent each line, including the closing quotes.</li><li>For longer notes with left-aligned text, equations, or tables, point `details_ch` to a Markdown file.</li><li>Use a path relative to the INI or an absolute path.</li><li>Refreshing the INI preserves the notes and the linked file reference.</li></ul> |
 
 For the standalone GUI, run `uv run python src/daq_keithley/main/SMU_Keithley_DAQ6510.py --gui`.
 
@@ -65,7 +93,7 @@ The GUI also accepts `--resource`.
 
 ## Channel startup settings and peaks
 
-Both modes read `src/daq_keithley/config/chs_config_daq6510.ini`. Select an INI channel in the GUI or pass its address or label to the CLI. The instrument still verifies the physical input before a run. Edit `range_value`, `nplc`, `autozero`, `autorange`, `shunt_ohm`, `rate_hz`, and `duration_s` for each DC-voltage channel. Set `samples_count` to capture a fixed number of readings. Missing fields use the application defaults in `constants.py`. Explicit CLI timing options take precedence. Instrument identity, relay state, scan and buffer metadata remain readback information.
+Both modes read the local `src/daq_keithley/config/chs_config_daq6510.ini` when it exists. Copy the [generic template](src/daq_keithley/config/chs_config_daq6510.example.ini) to that path or create it with **Save INI snapshot**. Set `label` in the local INI for a software alias, or set a label on the instrument using its front panel or the GUI channel editor. Select an input in the GUI or pass its numeric address, INI alias, or hardware label with `--channel`. Keep wiring notes and hardware snapshots in the ignored local config files. The instrument still verifies the physical input before a run. Edit `range_value`, `nplc`, `autozero`, `autorange`, `shunt_ohm`, `rate_hz`, and `duration_s` for each DC-voltage channel. Set `samples_count` to capture a fixed number of readings. Missing fields use the application defaults in `constants.py`. Explicit CLI timing options take precedence. Instrument identity, relay state, scan and buffer metadata remain readback information.
 
 The CSV keeps numeric readings in `current_ma` and marks detected peaks in `peak_current_ma` with a leading `*`, such as `*120.000000`. A peak is a reading strictly higher than both adjacent valid readings. Gaps and out-of-order timestamps break the comparison. Red circles mark peaks on the plots, with counts below the trace.
 
