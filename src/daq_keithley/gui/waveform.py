@@ -17,8 +17,8 @@ from matplotlib.figure import Figure
 from matplotlib.ticker import MultipleLocator
 from matplotlib.transforms import Transform
 
-from ui.theme import display
-from ui.widgets import panel
+from daq_keithley.gui.theme import display
+from daq_keithley.gui.widgets import panel
 
 
 class Waveform(QWidget):
@@ -67,6 +67,13 @@ class Waveform(QWidget):
 
         # Empty trace at construction: update trace function fills it once samples arrive.
         self.trace, = self.axes.plot([], [], color=theme["trace"], linewidth=1.25, zorder=3)
+        self.peaks, = self.axes.plot([], [], color="#c62828", marker="o", markersize=4, linestyle="none", zorder=4)
+        # Anchor the count in the figure footer below the time ticks.
+        self.peak_count = self.axes.annotate(
+            "Peaks: 0", (0, 0), xycoords="axes fraction",
+            xytext=(0, -17), textcoords="offset points", annotation_clip=False,
+            color=theme["text"], fontsize=9, va="top"
+        )
 
         # Placeholder shown while no finite reading exists.
         # The box behind the text uses the plot background so the grid stays hidden underneath.
@@ -82,7 +89,12 @@ class Waveform(QWidget):
             fontsize=9, color=theme["text"], backgroundcolor=theme["background"]
         )
 
-    def update_trace(self: Self, points: list[tuple[float, float]], window_s: int, full_scale_ma: float):
+    def update_trace(
+        self: Self, 
+        points: list[tuple[float, float]], 
+        window_s: int, full_scale_ma: float,
+        peaks: tuple[tuple[float, float], ...] = (), peak_count: int = 0
+    ):
         """
         Plot the latest window without changing the source timestamps.
         Shift timestamps only for display. 
@@ -98,12 +110,13 @@ class Waveform(QWidget):
         validity: Iterator[bool] = (math.isfinite(current) for _, current in points)
         has_current: bool = any(validity)
         show_placeholder: bool = not has_current
+        latest: float | None = None
 
         self.empty_title.set_visible(show_placeholder)
         self.empty_note.set_visible(show_placeholder)
 
         if has_current:
-            latest: float = points[-1][0]
+            latest = points[-1][0]
 
             elapsed_s: list[float] = [timestamp - latest for timestamp, _ in points]
             current_ma: list[float] = [current for _, current in points]
@@ -122,6 +135,15 @@ class Waveform(QWidget):
             self.trace.set_data([], [])
             self.axes.set_ylim(minimum_ma, full_scale_ma)
 
+        visible_peaks: list[tuple[float, float]] = []
+        if latest is not None:
+            visible_peaks = [(timestamp - latest, current) for timestamp, current in peaks if latest - window_s <= timestamp <= latest]
+
+        peak_x = [timestamp for timestamp, _ in visible_peaks]
+        peak_y = [current for _, current in visible_peaks]
+
+        self.peaks.set_data(peak_x, peak_y)
+        self.peak_count.set_text(f"Peaks: {len(visible_peaks):,} visible / {peak_count:,} total")
         self.canvas.draw_idle()
 
     def save_png(self: Self, path: Path):
