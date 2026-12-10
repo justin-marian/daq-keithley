@@ -11,6 +11,7 @@ import logging
 import math
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from collections.abc import Iterable
 from pathlib import Path
@@ -19,15 +20,15 @@ from typing import Protocol
 from typing import Self
 from typing import TextIO
 
-from constants import MAX_FETCH_READINGS
-from constants import OVERFLOW_LEVEL
-from constants import POLL_SLEEP_S
-from constants import PROGRESS_EVERY_S
-from constants import START_GRACE_S
-from constants import SHUNT_OHM
+from daq_keithley.constants import MAX_FETCH_READINGS
+from daq_keithley.constants import OVERFLOW_LEVEL
+from daq_keithley.constants import POLL_SLEEP_S
+from daq_keithley.constants import PROGRESS_EVERY_S
+from daq_keithley.constants import START_GRACE_S
+from daq_keithley.constants import SHUNT_OHM, TIME_WINDOWS_S
 
-from instrument import SMUKeithleyDAQ6510
-from plotting import CurrentStatistics
+from daq_keithley.instrument import SMUKeithleyDAQ6510
+from daq_keithley.plotting import CurrentStatistics
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +103,14 @@ class BufferStreamer(threading.Thread):
 
         # Running statistics, kept here so the report does not need to re-read the CSV.
         self.current_statistics = CurrentStatistics()
+
+        # A peak needs a following sample. Hold one CSV row across drains so
+        # a peak at the boundary between instrument blocks is still marked.
+        self.pending_row: tuple[str, str, str] | None = None
+        self.previous_point = (math.nan, math.nan)
+        self.pending_point = (math.nan, math.nan)
+        self.peak_count = 0
+        self.recent_peaks: deque[tuple[float, float]] = deque()
         self.first_t: float | None = None
         self.last_t: float | None = None
         self.dt_min: float = math.inf
@@ -127,7 +136,7 @@ class BufferStreamer(threading.Thread):
         """
         with open(self.csv_file, "w", newline="", encoding="utf-8") as file:
             writer = csv.writer(file)
-            writer.writerow(["elapsed_s", "voltage_V", "current_ma"])
+            writer.writerow(["elapsed_s", "voltage_V", "current_ma", "peak_current_ma"])
 
             self.daq.start()
             started = time.perf_counter()
@@ -136,54 +145,59 @@ class BufferStreamer(threading.Thread):
             abort_sent = False
             last_progress: float = started
 
-            while True:
-                # A stop request aborts the trigger exactly once.
-                if self.stop_event.is_set() and not abort_sent:
-                    message = "Stopping: aborting the trigger model and saving what was measured..."
-                    logger.info(message)
-                    self.daq.abort()
-                    abort_sent = True
-                    self.aborted = True
+            try:
+                while True:
+                    # A stop request aborts the trigger exactly once.
+                    if self.stop_event.is_set() and not abort_sent:
+                        message = "Stopping: aborting the trigger model and saving what was measured..."
+                        logger.info(message)
+                        self.daq.abort()
+                        abort_sent = True
+                        self.aborted = True
 
-                # State is read BEFORE draining: 
-                # If it already says finished, the drain below is the last one,
-                # so this iteration's fetched block is guaranteed to include everything the instrument produced.
-                state = self.daq.trigger_state()
+                    # State is read BEFORE draining:
+                    # If it already says finished, the drain below is the last one,
+                    # so this iteration's fetched block is guaranteed to include everything the instrument produced.
+                    state = self.daq.trigger_state()
 
-                if state in self.ACTIVE:
-                    saw_active = True
-                if state == "FAILED":
-                    raise RuntimeError("DAQ6510 trigger model ended in state FAILED.")
+                    if state in self.ACTIVE:
+                        saw_active = True
+                    if state == "FAILED":
+                        raise RuntimeError("DAQ6510 trigger model ended in state FAILED.")
 
-                fetched = self.drain_buffer(writer, file)
+                    fetched = self.drain_buffer(writer, file)
 
-                # Progress is logged on a wall-clock cadence, not per iteration, so a fast poll does not flood the console.
-                now = time.perf_counter()
-                if now - last_progress >= PROGRESS_EVERY_S:
-                    last_progress = now
-                    elapsed_s: float = self.last_t or 0.0
-                    progress = f"  {self.total_saved:,} readings saved, t = {elapsed_s:.1f} s, state {state}"
-                    logger.info(progress)
+                    # Progress is logged on a wall-clock cadence, not per iteration, so a fast poll does not flood the console.
+                    now = time.perf_counter()
+                    if now - last_progress >= PROGRESS_EVERY_S:
+                        last_progress = now
+                        elapsed_s: float = self.last_t or 0.0
+                        progress = f"  {self.total_saved:,} readings saved, t = {elapsed_s:.1f} s, state {state}"
+                        logger.info(progress)
 
-                if state in self.FINISHED:
-                    # Trust IDLE only when the run has been seen active, was aborted, produced the expected count, or outlived the grace period. 
-                    # A finished state observed before any of those is a stale reply from a previous run and must not end the loop.
-                    reached: bool = self.expected_count is not None and self.total_saved >= self.expected_count
-                    trusted: bool = saw_active or abort_sent or reached or now - started > START_GRACE_S
+                    if state in self.FINISHED:
+                        # Trust IDLE only when the run has been seen active, was aborted, produced the expected count, or outlived the grace period.
+                        # A finished state observed before any of those is a stale reply from a previous run and must not end the loop.
+                        reached: bool = self.expected_count is not None and self.total_saved >= self.expected_count
+                        trusted: bool = saw_active or abort_sent or reached or now - started > START_GRACE_S
 
-                    # The drain has caught up with the write head, so there is nothing more to fetch.
-                    if trusted and self.total_saved >= self.total_written:
-                        break
+                        # The drain has caught up with the write head, so there is nothing more to fetch.
+                        if trusted and self.total_saved >= self.total_written:
+                            break
 
-                # An EMPTY trigger state after the grace period means no template was ever loaded; 
-                # This is a configuration failure, not a normal end of run.
-                if state == "EMPTY" and now - started > START_GRACE_S:
-                    raise RuntimeError("DAQ6510 trigger model is EMPTY; the template was not loaded.")
+                    # An EMPTY trigger state after the grace period means no template was ever loaded;
+                    # This is a configuration failure, not a normal end of run.
+                    if state == "EMPTY" and now - started > START_GRACE_S:
+                        raise RuntimeError("DAQ6510 trigger model is EMPTY; the template was not loaded.")
 
-                # Sleep only when the drain found nothing.
-                # A burst of new readings is copied without waiting a poll interval between each one.
-                if not fetched:
-                    time.sleep(POLL_SLEEP_S)
+                    # Sleep only when the drain found nothing.
+                    # A burst of new readings is copied without waiting a poll interval between each one.
+                    if not fetched:
+                        time.sleep(POLL_SLEEP_S)
+            finally:
+                if self.pending_row is not None:
+                    writer.writerow((*self.pending_row, ""))
+                    self.pending_row = None
 
     def update_write_position(self: Self) -> int:
         """
@@ -258,14 +272,14 @@ class BufferStreamer(threading.Thread):
         Write instrument readings and update the run's statistics.
 
         Each row carries a voltage in volts and an elapsed time in seconds.
-        Invalid and over-range readings still reach the CSV, but as NaN, so the trace shows a gap instead of a fabricated value.
+        Invalid and out-of-range readings still reach the CSV, but as NaN, so the trace shows a gap instead of a fabricated value.
 
         The display callback, when set, receives seconds-and-milliamps pairs.
         A reading whose timestamp cannot be placed on the plot is dropped from that callback while remaining in the CSV.
 
         Time statistics (min and max spacing, order errors, gaps) only consider readings with a usable timestamp, since a NaN time cannot be compared.
         """
-        out: list[tuple[str, str, str]] = []
+        out: list[tuple[str, str, str, str]] = []
         live: list[tuple[float, float]] = []
 
         for voltage_v, relative_s in rows:
@@ -293,7 +307,11 @@ class BufferStreamer(threading.Thread):
             if self.on_readings is not None and valid_time:
                 live.append((relative_s, current_ma))
 
-            out.append((f"{relative_s:.9f}", f"{voltage_v:.12g}", f"{current_ma:.6f}"))
+            row = (f"{relative_s:.9f}", f"{voltage_v:.12g}", f"{current_ma:.6f}")
+            point = (relative_s, current_ma)
+            marked = self.mark_peak(row, point)
+            if marked is not None:
+                out.append(marked)
 
             if not valid_time:
                 continue
@@ -318,6 +336,38 @@ class BufferStreamer(threading.Thread):
         writer.writerows(out)
         if self.on_readings is not None:
             self.on_readings(live)
+
+    def mark_peak(self: Self, row: tuple[str, str, str], point: tuple[float, float]) -> tuple[str, str, str, str] | None:
+        """
+        Finalize the previous row once its right neighbor arrives.
+
+        Count strict local maxima on the signed current trace. Invalid
+        values, repeated timestamps, and time gaps break the comparison.
+        """
+        left_t, left = self.previous_point
+        center_t, center = self.pending_point
+        right_t, right = point
+        peak_value = ""
+        if (
+            0 < center_t - left_t <= self.gap_limit_s
+            and 0 < right_t - center_t <= self.gap_limit_s
+            and center > left and center > right
+        ):
+            peak_value = f"*{center:.6f}"
+            self.peak_count += 1
+            self.recent_peaks.append(self.pending_point)
+
+        cutoff = right_t - TIME_WINDOWS_S[-1]
+        while self.recent_peaks and self.recent_peaks[0][0] < cutoff:
+            self.recent_peaks.popleft()
+
+        pending = self.pending_row
+        self.previous_point = self.pending_point
+        self.pending_point = point
+        self.pending_row = row
+        if pending is None:
+            return None
+        return (*pending, peak_value)
 
     def report_run(self: Self, requested_rate_hz: float):
         """
@@ -351,7 +401,7 @@ class BufferStreamer(threading.Thread):
         if shortfall:
             warnings.append(f"WARNING: only {n:,} of {expected:,} requested readings were obtained.")
         if self.overflows:
-            warnings.append(f"WARNING: {self.overflows:,} readings were over-range (> range); stored as nan current.")
+            warnings.append(f"WARNING: {self.overflows:,} readings were out-of-range (> range); stored as nan current.")
         if self.invalid:
             warnings.append(f"WARNING: {self.invalid:,} readings were invalid; stored as nan current.")
 
