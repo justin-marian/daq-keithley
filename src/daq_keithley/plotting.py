@@ -81,7 +81,11 @@ def plot_current(csv_file: Path, channel: str, show: bool):
 
     elapsed_s: list[float] = []
     current_ma: list[float] = []
+
     statistics = CurrentStatistics()
+
+    peak_s: list[float] = []
+    peak_ma: list[float] = []
 
     with open(csv_file, "r", encoding="utf-8") as file:
         for row in csv.DictReader(file):
@@ -89,7 +93,13 @@ def plot_current(csv_file: Path, channel: str, show: bool):
             if not math.isfinite(current):
                 continue
 
-            elapsed_s.append(float(row["elapsed_s"]))
+            elapsed = float(row["elapsed_s"])
+            elapsed_s.append(elapsed)
+
+            if row.get("peak_current_ma", "").startswith("*"):
+                peak_s.append(elapsed)
+                peak_ma.append(current)
+
             current_ma.append(current)
             statistics.add(current)
 
@@ -113,9 +123,14 @@ def plot_current(csv_file: Path, channel: str, show: bool):
         hovertemplate="t = %{x:.3f} s<br>I = %{y:.6f} mA<extra></extra>"
     ))
 
+    figure.add_trace(go.Scattergl(
+        x=peak_s, y=peak_ma, mode="markers", name="Peak current",
+        marker=dict(color="#c62828", size=5, symbol="circle")
+    ))
+
     figure.update_layout(
         title=channel,
-        xaxis_title="DAQ6510 relative time [s]", yaxis_title="Current [mA]",
+        xaxis_title=f"DAQ6510 relative time [s] · Peaks: {len(peak_s):,}", yaxis_title="Current [mA]",
         hovermode="x unified", template="plotly_white",
         showlegend=False, margin=dict(l=70, r=20, t=50, b=50),
         annotations=[dict(
