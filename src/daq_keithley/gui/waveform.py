@@ -9,13 +9,14 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Self
 
+from PySide6.QtGui import QResizeEvent
+from PySide6.QtWidgets import QSizePolicy
 from PySide6.QtWidgets import QVBoxLayout
 from PySide6.QtWidgets import QWidget
 
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
-from matplotlib.ticker import MultipleLocator
-from matplotlib.transforms import Transform
+from matplotlib.ticker import AutoLocator
 
 from daq_keithley.gui.theme import display
 from daq_keithley.gui.widgets import panel
@@ -48,8 +49,12 @@ class Waveform(QWidget):
 
         # Embed the same figure that Save PNG writes to disk.
         self.canvas = FigureCanvasQTAgg(self.figure)
-        self.canvas.setMinimumHeight(300)
-        self.canvas.setMaximumHeight(380)
+        self.setMinimumHeight(240)
+
+        # Let the dashboard allocate spare height above the chart minimum.
+        policy = self.sizePolicy()
+        policy.setVerticalPolicy(QSizePolicy.Policy.Ignored)
+        self.setSizePolicy(policy)
         plot.addWidget(self.canvas)
 
         # Axes chrome: grid behind the trace, neutral spines, no tick marks, labels in the theme text color.
@@ -64,6 +69,7 @@ class Waveform(QWidget):
 
         self.axes.set_xlabel("Time from latest reading (s)", fontsize=9, loc="right", color=theme["text"])
         self.axes.set_ylabel("Current (mA)", fontsize=9, loc="top", color=theme["text"])
+        self.axes.xaxis.set_major_locator(AutoLocator())
 
         # Empty trace at construction: update trace function fills it once samples arrive.
         self.trace, = self.axes.plot([], [], color=theme["trace"], linewidth=1.25, zorder=3)
@@ -75,19 +81,34 @@ class Waveform(QWidget):
             color=theme["text"], fontsize=9, va="top"
         )
 
-        # Placeholder shown while no finite reading exists.
-        # The box behind the text uses the plot background so the grid stays hidden underneath.
-        axes_coordinates: Transform = self.axes.transAxes
-        self.empty_title = self.axes.text(
-            0.5, 0.55, "Awaiting instrument samples",
-            transform=axes_coordinates, ha="center", va="center",
+        # Center the waiting message as a block.
+        # Point offsets keep the lines together when the plot height changes or the figure is exported.
+        center = (0.5, 0.5)
+        self.empty_title = self.axes.annotate(
+            "Awaiting instrument samples", center, xycoords="axes fraction",
+            xytext=(0, 4), textcoords="offset points", ha="center", va="bottom",
             fontsize=12, color=theme["text"], backgroundcolor=theme["background"]
         )
-        self.empty_note = self.axes.text(
-            0.5, 0.45, "The waveform appears when the DAQ6510 streams valid readings.",
-            transform=axes_coordinates, ha="center", va="center",
+        self.empty_note = self.axes.annotate(
+            "The waveform appears when the DAQ6510 streams valid readings.",
+            center, xycoords="axes fraction",
+            xytext=(0, -4), textcoords="offset points", ha="center", va="top",
             fontsize=9, color=theme["text"], backgroundcolor=theme["background"]
         )
+
+    def resizeEvent(self: Self, event: QResizeEvent):
+        """Give wide charts a taller minimum while keeping short windows scrollable."""
+        width = event.size().width()
+
+        scaled_minimum = round(width / 4)
+        minimum_height = min(340, max(240, scaled_minimum))
+
+        preferred_height = round(width * 9 / 16)
+        height_limit = max(minimum_height, preferred_height)
+
+        self.setMinimumHeight(minimum_height)
+        self.setMaximumHeight(height_limit)
+        super().resizeEvent(event)
 
     def update_trace(
         self: Self, 
@@ -102,10 +123,7 @@ class Waveform(QWidget):
         While no finite current is available, show the nominal full-scale range and a waiting message instead.
         """
         left_edge_s: int = -window_s
-        time_locator = MultipleLocator(window_s)
-
         self.axes.set_xlim(left_edge_s, 0)
-        self.axes.xaxis.set_major_locator(time_locator)
 
         validity: Iterator[bool] = (math.isfinite(current) for _, current in points)
         has_current: bool = any(validity)
