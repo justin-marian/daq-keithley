@@ -79,43 +79,44 @@ References:
     p.22  USB binary transfer 272,000 readings/s with relative timestamp
 """
 
-import sys
-import logging
-import struct
-import time
-from typing import Self
-import pyvisa
-from pyvisa.resources import MessageBasedResource
-from collections.abc import Iterator
-from contextlib import contextmanager
-from typing import cast
-from pyvisa.errors import VisaIOError
+import argparse
 import csv
+import logging
 import math
-from collections.abc import Iterable
-from pathlib import Path
-from typing import NamedTuple
+import re
+import struct
+import sys
 import threading
+import time
 from collections import deque
 from collections.abc import Callable
-from typing import ClassVar
-from typing import Protocol
-from typing import TextIO
-import re
+from collections.abc import Iterable
+from collections.abc import Iterator
 from configparser import ConfigParser
 from configparser import Error as ConfigError
+from contextlib import contextmanager
 from dataclasses import fields
 from dataclasses import replace
+from datetime import datetime
+from pathlib import Path
 from typing import Annotated
+from typing import ClassVar
+from typing import NamedTuple
+from typing import NoReturn
+from typing import Protocol
+from typing import Self
+from typing import TextIO
+from typing import cast
+
 from pydantic import ConfigDict
-from pydantic import Field
 from pydantic import ValidationInfo
+from pydantic import Field
 from pydantic import field_validator
 from pydantic import with_config
 from pydantic.dataclasses import dataclass
-import argparse
-from datetime import datetime
-from typing import NoReturn
+from pyvisa import ResourceManager
+from pyvisa.errors import VisaIOError
+from pyvisa.resources import MessageBasedResource
 
 
 # --------------------------------------------------------------------------------------
@@ -232,7 +233,7 @@ class SMUKeithleyDAQ6510:
     The measurement aperture and buffer capacity are available after their respective setup methods.
     """
 
-    def __init__(self: Self, rm: pyvisa.ResourceManager, inst: MessageBasedResource, resource_name: str):
+    def __init__(self: Self, rm: ResourceManager, inst: MessageBasedResource, resource_name: str):
         self.rm = rm
         self.inst = inst
         self.resource_name = resource_name
@@ -594,7 +595,7 @@ class SMUKeithleyDAQ6510:
 
         try:
             raw = self.query_binary(command)
-        except pyvisa.errors.VisaIOError as error:
+        except VisaIOError as error:
             detail = ""
             try:
                 self.raise_on_instrument_error("TRAC:DATA?")
@@ -684,12 +685,12 @@ def describe_visa_error(error: VisaIOError) -> str:
     return f"{hint}: {detail}"
 
 
-def list_resources(rm: pyvisa.ResourceManager) -> list[str]:
+def list_resources(rm: ResourceManager) -> list[str]:
     """List addresses visible to a VISA backend; discovery failure reads as empty."""
     try:
         resources = list(rm.list_resources())
         return resources
-    except pyvisa.errors.VisaIOError as error:
+    except VisaIOError as error:
         logger.debug(f"List of available resources raised {describe_visa_error(error)}")
         return []
 
@@ -724,7 +725,7 @@ def pick_daq_resource(resources: list[str]) -> str | None:
     return best
 
 
-def open_connection(resource: str | None, timeout_ms: int) -> tuple[pyvisa.ResourceManager, MessageBasedResource, str]:
+def open_connection(resource: str | None, timeout_ms: int) -> tuple[ResourceManager, MessageBasedResource, str]:
     """
     Open a session with the selected resource and I/O timeout.
 
@@ -743,7 +744,7 @@ def open_connection(resource: str | None, timeout_ms: int) -> tuple[pyvisa.Resou
         label: str = backend or "default VISA"
 
         try:
-            rm = pyvisa.ResourceManager(backend)
+            rm = ResourceManager(backend)
         except Exception as error:
             error_text = " ".join(str(error).splitlines())
             notes.append(f"{label}: backend could not be loaded ({error_text})")
@@ -771,7 +772,7 @@ def open_connection(resource: str | None, timeout_ms: int) -> tuple[pyvisa.Resou
                     message_resource = cast(MessageBasedResource, inst)
                     return rm, message_resource, target
 
-                except pyvisa.errors.VisaIOError as error:
+                except VisaIOError as error:
                     last_error = error
                     logger.debug(f"[{label}] open_resource({target}) failed: {error.abbreviation}")
                     if attempt < attempts:
@@ -2381,7 +2382,7 @@ def main(argv: list[str] | None = None) -> int:
         logger.error("Error: measurement interrupted by user.")
         interrupt_exit = 130
         return interrupt_exit
-    except pyvisa.errors.VisaIOError as error:
+    except VisaIOError as error:
         logger.error(describe_visa_error(error))
         EXIT_FAILURE_VISA = 2
         return EXIT_FAILURE_VISA
@@ -2399,6 +2400,7 @@ def run_oscilloscope(argv: list[str]) -> int:
     from PySide6.QtWidgets import QFrame
     from PySide6.QtWidgets import QLabel
     from PySide6.QtWidgets import QPushButton
+    from PySide6.QtWidgets import QSizePolicy
     from qtawesome import icon
     from math import isfinite
     from typing import Self
@@ -2425,8 +2427,7 @@ def run_oscilloscope(argv: list[str]) -> int:
     from pathlib import Path
     from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
     from matplotlib.figure import Figure
-    from matplotlib.ticker import MultipleLocator
-    from matplotlib.transforms import Transform
+    from matplotlib.ticker import AutoLocator
     from typing import ClassVar
     from PySide6.QtWidgets import QButtonGroup
     from collections import deque
@@ -2436,7 +2437,10 @@ def run_oscilloscope(argv: list[str]) -> int:
     from PySide6.QtCore import QObject
     from collections.abc import Callable
     from functools import partial
+    from PySide6.QtGui import QTextOption
     from PySide6.QtWidgets import QDialog
+    from PySide6.QtWidgets import QDialogButtonBox
+    from PySide6.QtWidgets import QPlainTextEdit
     from PySide6.QtWidgets import QFileDialog
     from PySide6.QtWidgets import QFormLayout
     from PySide6.QtWidgets import QMessageBox
@@ -2452,9 +2456,11 @@ def run_oscilloscope(argv: list[str]) -> int:
     import logging
     import sys
     from PySide6.QtGui import QCloseEvent
+    from PySide6.QtGui import QResizeEvent
     from PySide6.QtGui import QFont
     from PySide6.QtGui import QFontDatabase
     from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QBoxLayout
     from PySide6.QtWidgets import QScrollArea
     from matplotlib import get_data_path
 
@@ -2669,6 +2675,34 @@ def run_oscilloscope(argv: list[str]) -> int:
         return frame
 
 
+    def show_error_details(parent: QWidget, detail: str):
+        """
+        Display the complete instrument error in a scrollable, selectable view.
+
+        Wrap long VISA addresses and commands at the edge of the text area.
+        Keeping the diagnostic here lets the originating window keep its size.
+        """
+        dialog = QDialog(parent)
+        dialog.setWindowTitle("DAQ6510 error details")
+        width = min(parent.width(), 680)
+        height = min(parent.height(), 420)
+        dialog.resize(width, height)
+
+        text = QPlainTextEdit()
+        text.setReadOnly(True)
+        text.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        text.setPlainText(detail)
+
+        actions = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        actions.rejected.connect(dialog.reject)
+
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(text)
+        layout.addWidget(actions)
+        dialog.exec()
+        dialog.deleteLater()
+
+
     # --------------------------------------------------------------------------------------
     # Config
     # --------------------------------------------------------------------------------------
@@ -2805,11 +2839,13 @@ def run_oscilloscope(argv: list[str]) -> int:
             layout.addWidget(card)
 
             content = QVBoxLayout(card)
+            self.card_layout = content
             content.setContentsMargins(16, 12, 16, 14)
             content.setSpacing(10)
 
-            # Heading: title on the left, toggle button on the right.
+            # Keep the title on the left and the toggle at the right edge of the card.
             heading = QHBoxLayout()
+            heading.setSpacing(12)
             title = label("Measurement configuration", size=11, bold=True)
             heading.addWidget(title)
             heading.addStretch()
@@ -2831,7 +2867,7 @@ def run_oscilloscope(argv: list[str]) -> int:
             self.time_window = choices(window_labels, window_index)
 
             primary = QGridLayout()
-            primary.setColumnStretch(0, 1)
+            primary.setColumnStretch(0, 2)
             primary.setColumnStretch(1, 1)
             primary.setHorizontalSpacing(16)
 
@@ -2844,9 +2880,18 @@ def run_oscilloscope(argv: list[str]) -> int:
 
             self.profile_picker = picker
             picker.setVisible(bool(configured))
-            primary.addWidget(picker, 2, 0)
+            self.channel.setVisible(not configured)
 
-            add_field(primary, 0, 0, "Scanner input", self.channel)
+            # Align the scanner and time-window controls. Show the hardware
+            # label below the picker only when no INI profile is selected.
+            channel_field = QWidget()
+            channel_controls = QVBoxLayout(channel_field)
+            channel_controls.setContentsMargins(0, 0, 0, 0)
+            channel_controls.setSpacing(4)
+            channel_controls.addWidget(picker)
+            channel_controls.addWidget(self.channel)
+
+            add_field(primary, 0, 0, "Scanner input", channel_field)
             add_field(primary, 0, 1, "Time window", self.time_window)
             content.addLayout(primary)
 
@@ -2907,21 +2952,28 @@ def run_oscilloscope(argv: list[str]) -> int:
             self.count.setMinimumHeight(30)
             self.count.setValidator(count_validator)
 
-            # Grid registration: two columns, one caption above each editor.
+            # Pair the timing inputs and measurement inputs in two grids. On a
+            # wide card the grids share a row. A narrow card stacks them in order.
             layout = QVBoxLayout(self.details)
             layout.setContentsMargins(0, 0, 0, 0)
+            self.detail_fields = QBoxLayout(QBoxLayout.Direction.TopToBottom)
+            self.detail_fields.setSpacing(12)
+            layout.addLayout(self.detail_fields)
 
-            grid = QGridLayout()
-            grid.setColumnStretch(0, 1)
-            grid.setColumnStretch(1, 1)
-            grid.setHorizontalSpacing(16)
+            self.timing_fields = QGridLayout()
+            self.range_fields = QGridLayout()
+            for grid in (self.timing_fields, self.range_fields):
+                grid.setColumnStretch(0, 1)
+                grid.setColumnStretch(1, 1)
+                grid.setHorizontalSpacing(16)
+                self.detail_fields.addLayout(grid, 1)
 
-            add_field(grid, 0, 0, "Sample rate (Hz)", self.rate)
-            add_field(grid, 0, 1, "NPLC", self.nplc)
-            add_field(grid, 1, 0, "Line frequency for preview", self.line)
-            add_field(grid, 1, 1, "Shunt resistance (\u03a9)", self.shunt)
-            add_field(grid, 2, 0, "DC voltage range", self.voltage_range)
-            add_field(grid, 2, 1, "Acquisition mode", self.mode)
+            add_field(self.timing_fields, 0, 0, "Sample rate (Hz)", self.rate)
+            add_field(self.timing_fields, 0, 1, "NPLC", self.nplc)
+            add_field(self.timing_fields, 1, 0, "Line frequency for preview", self.line)
+            add_field(self.timing_fields, 1, 1, "Shunt resistance (\u03a9)", self.shunt)
+            add_field(self.range_fields, 0, 0, "DC voltage range", self.voltage_range)
+            add_field(self.range_fields, 0, 1, "Acquisition mode", self.mode)
 
             # Stacked extent: match page order to the mode list so Qt can switch
             # between them without a mapping table.
@@ -2945,14 +2997,32 @@ def run_oscilloscope(argv: list[str]) -> int:
             autozero_text: str = "On" if AUTOZERO else "Off \u00b7 instrument setup"
             autozero_label = label("Autozero", muted=True)
             self.autozero_value = label(autozero_text)
-            grid.addWidget(extent, 6, 0, 2, 1)
-            grid.addWidget(autozero_label, 6, 1)
-            grid.addWidget(self.autozero_value, 7, 1)
-            layout.addLayout(grid)
+            self.range_fields.addWidget(extent, 2, 0, 2, 1)
+            self.range_fields.addWidget(autozero_label, 2, 1)
+            self.range_fields.addWidget(self.autozero_value, 3, 1)
 
             note = label("Settings are applied on Start. The DAQ6510 reads its own line frequency for acquisition.", muted=True)
             note.setWordWrap(True)
             layout.addWidget(note)
+
+        def arrange_fields(self: Self, card_width: int):
+            """
+            Place the advanced editor grids side by side when two equal-width grids fit.
+            Use Qt's size hints so the breakpoint follows the font and theme.
+            """
+            margins = self.card_layout.contentsMargins()
+            usable_width = card_width - margins.left() - margins.right()
+
+            timing_width = self.timing_fields.sizeHint().width()
+            range_width = self.range_fields.sizeHint().width()
+            advanced_width = 2 * max(timing_width, range_width) + self.detail_fields.spacing()
+
+            direction = QBoxLayout.Direction.TopToBottom
+            if usable_width >= advanced_width:
+                direction = QBoxLayout.Direction.LeftToRight
+
+            if self.detail_fields.direction() != direction:
+                self.detail_fields.setDirection(direction)
 
         def show_details(self: Self, visible: bool) :
             """Toggle the advanced editors and relabel the button to match."""
@@ -2971,7 +3041,7 @@ def run_oscilloscope(argv: list[str]) -> int:
         def load_profile(self: Self, profile: CaptureProfile):
             """Load a run's editable values, leaving the persisted INI unchanged."""
             self.profile = profile
-            self.channel.setText(profile.title)
+            self.channel.hide()
 
             autozero_text = "On" if profile.autozero else "Off"
 
@@ -3030,6 +3100,7 @@ def run_oscilloscope(argv: list[str]) -> int:
                 title = f"{values.label} · {title}"
 
             self.channel.setText(title)
+            self.channel.show()
 
             nplc = NPLC
             voltage_range = RANGE_V
@@ -3159,8 +3230,11 @@ def run_oscilloscope(argv: list[str]) -> int:
 
             # Embed the same figure that Save PNG writes to disk.
             self.canvas = FigureCanvasQTAgg(self.figure)
-            self.canvas.setMinimumHeight(300)
-            self.canvas.setMaximumHeight(380)
+            self.setMinimumHeight(240)
+            # Let the dashboard allocate spare height above the chart minimum.
+            policy = self.sizePolicy()
+            policy.setVerticalPolicy(QSizePolicy.Policy.Ignored)
+            self.setSizePolicy(policy)
             plot.addWidget(self.canvas)
 
             # Axes chrome: grid behind the trace, neutral spines, no tick marks, labels in the theme text color.
@@ -3175,6 +3249,7 @@ def run_oscilloscope(argv: list[str]) -> int:
 
             self.axes.set_xlabel("Time from latest reading (s)", fontsize=9, loc="right", color=theme["text"])
             self.axes.set_ylabel("Current (mA)", fontsize=9, loc="top", color=theme["text"])
+            self.axes.xaxis.set_major_locator(AutoLocator())
 
             # Empty trace at construction: update trace function fills it once samples arrive.
             self.trace, = self.axes.plot([], [], color=theme["trace"], linewidth=1.25, zorder=3)
@@ -3186,19 +3261,32 @@ def run_oscilloscope(argv: list[str]) -> int:
                 color=theme["text"], fontsize=9, va="top"
             )
 
-            # Placeholder shown while no finite reading exists.
-            # The box behind the text uses the plot background so the grid stays hidden underneath.
-            axes_coordinates: Transform = self.axes.transAxes
-            self.empty_title = self.axes.text(
-                0.5, 0.55, "Awaiting instrument samples",
-                transform=axes_coordinates, ha="center", va="center",
+            # Center the waiting message as a block. Point offsets keep the lines
+            # together when the plot height changes or the figure is exported.
+            center = (0.5, 0.5)
+            self.empty_title = self.axes.annotate(
+                "Awaiting instrument samples", center, xycoords="axes fraction",
+                xytext=(0, 4), textcoords="offset points", ha="center", va="bottom",
                 fontsize=12, color=theme["text"], backgroundcolor=theme["background"]
             )
-            self.empty_note = self.axes.text(
-                0.5, 0.45, "The waveform appears when the DAQ6510 streams valid readings.",
-                transform=axes_coordinates, ha="center", va="center",
+            self.empty_note = self.axes.annotate(
+                "The waveform appears when the DAQ6510 streams valid readings.",
+                center, xycoords="axes fraction",
+                xytext=(0, -4), textcoords="offset points", ha="center", va="top",
                 fontsize=9, color=theme["text"], backgroundcolor=theme["background"]
             )
+
+        def resizeEvent(self: Self, event: QResizeEvent):
+            """Give wide charts a taller minimum while keeping short windows scrollable."""
+            width = event.size().width()
+            scaled_minimum = round(width / 4)
+            minimum_height = min(340, max(240, scaled_minimum))
+            preferred_height = round(width * 9 / 16)
+            height_limit = max(minimum_height, preferred_height)
+
+            self.setMaximumHeight(height_limit)
+            self.setMinimumHeight(minimum_height)
+            super().resizeEvent(event)
 
         def update_trace(
             self: Self,
@@ -3213,10 +3301,7 @@ def run_oscilloscope(argv: list[str]) -> int:
             While no finite current is available, show the nominal full-scale range and a waiting message instead.
             """
             left_edge_s: int = -window_s
-            time_locator = MultipleLocator(window_s)
-
             self.axes.set_xlim(left_edge_s, 0)
-            self.axes.xaxis.set_major_locator(time_locator)
 
             validity: Iterator[bool] = (math.isfinite(current) for _, current in points)
             has_current: bool = any(validity)
@@ -3336,9 +3421,11 @@ def run_oscilloscope(argv: list[str]) -> int:
         value = label("\u2014", size=13, bold=True)
         equation = label(formula, muted=True)
 
-        cell.addWidget(caption)
-        cell.addWidget(value)
-        cell.addWidget(equation)
+        for widget in (caption, value, equation):
+            policy = widget.sizePolicy()
+            policy.setHorizontalPolicy(QSizePolicy.Policy.Maximum)
+            widget.setSizePolicy(policy)
+            cell.addWidget(widget, alignment=Qt.AlignmentFlag.AlignLeft)
         grid.addLayout(cell, row, column)
 
         return value
@@ -3359,16 +3446,19 @@ def run_oscilloscope(argv: list[str]) -> int:
             """
             super().__init__()
 
+            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+
             self.sections_layout = QVBoxLayout(self)
             self.sections_layout.setContentsMargins(0, 0, 0, 0)
             self.sections_layout.setSpacing(12)
 
             self.initialize_nominal()
             self.initialize_live()
+            self.arrange_fields(0)
 
         def section(self: Self, title: str, caption: str) -> QVBoxLayout:
             """
-            The card has a bold heading on the left and a muted caption on the right, both on a single row above the body. 
+            Place the heading on the left and its caption at the right edge of the card.
             Callers keep the returned layout and populate it with the card's contents.
             """
             card = panel()
@@ -3382,9 +3472,10 @@ def run_oscilloscope(argv: list[str]) -> int:
 
             heading_label = label(title, size=11, bold=True)
             caption_label = label(caption, muted=True)
+            caption_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
-            heading.addWidget(heading_label)
-            heading.addStretch()
+            heading.setSpacing(10)
+            heading.addWidget(heading_label, 1)
             heading.addWidget(caption_label)
 
             content.addLayout(heading)
@@ -3392,7 +3483,7 @@ def run_oscilloscope(argv: list[str]) -> int:
 
         def initialize_nominal(self: Self):
             """
-            Lays out six derived figures in a two-row grid: 
+            Group the six derived figures in a grid that reflows with the window.
                 * requested interval, integration aperture, (nominal)[trigger delay, duration, current range], and planned reading count. 
             Each cell shows its formula under the value so the derivation is visible while the fields are empty.
             """
@@ -3400,8 +3491,9 @@ def run_oscilloscope(argv: list[str]) -> int:
 
             grid = QGridLayout()
             grid.setVerticalSpacing(9)
-            for column in range(3):
-                grid.setColumnStretch(column, 1)
+            self.nominal_grid = grid
+            # Give spare width to the empty column after the metrics.
+            grid.setColumnStretch(3, 1)
 
             self.interval = metric(grid, 0, 0, "Requested interval", Formula.INTERVAL)
             self.aperture = metric(grid, 0, 1, "Integration aperture", Formula.APERTURE)
@@ -3414,7 +3506,7 @@ def run_oscilloscope(argv: list[str]) -> int:
         def initialize_live(self: Self):
             """
             Live-readings section for the four current statistics.
-            Lays out the latest, minimum, average, and maximum current in a single row.
+            Group the latest, minimum, average, and maximum current in a responsive grid.
             Values by default are empty until the first block of finite readings arrive from the worker.
             The values received are the actually ones offered by the measurement unit tool.
             """
@@ -3439,8 +3531,9 @@ def run_oscilloscope(argv: list[str]) -> int:
             content.addLayout(choices)
 
             grid = QGridLayout()
-            for column in range(4):
-                grid.setColumnStretch(column, 1)
+            grid.setVerticalSpacing(9)
+            self.live_grid = grid
+            grid.setColumnStretch(4, 1)
 
             self.latest = metric(grid, 0, 0, "Current", Formula.CURRENT)
             self.minimum = metric(grid, 0, 1, "Minimum", Formula.MINIMUM)
@@ -3452,6 +3545,63 @@ def run_oscilloscope(argv: list[str]) -> int:
             self.note.setWordWrap(True)
 
             content.addWidget(self.note)
+
+        def arrange_fields(self: Self, card_width: int):
+            """
+            Use the widest grouping that fits the current font and metric captions.
+
+            Reuse the cells in reading order when wrapping to another row. The empty
+            column absorbs unused width so the populated columns stay together.
+            """
+            sections = ((self.nominal_grid, (6, 3, 2, 1)), (self.live_grid, (4, 2, 1)))
+            for grid, column_options in sections:
+                card = grid.parentWidget()
+                if not card or not card.layout():
+                    continue
+                
+                margins = card.layout().contentsMargins() # type: ignore
+                frame = card.contentsMargins()
+                usable_width = card_width - margins.left() - margins.right() - frame.left() - frame.right()
+                spacing = min(24, max(10, usable_width // 60))
+                grid.setHorizontalSpacing(spacing)
+
+                # Safely extract layouts from the grid
+                cells = []
+                for index in range(grid.count()):
+                    item = grid.itemAt(index)
+                    if item and item.layout():
+                        cells.append(item.layout())
+
+                if not cells:
+                    continue
+
+                columns = 1 # Initialize to prevent Pylance unbound error
+                for cols in column_options:
+                    widths = []
+                    for index in range(cols):
+                        col_cells = [c for c in cells[index::cols] if c is not None]
+                        if col_cells:
+                            widths.append(max(c.sizeHint().width() for c in col_cells))
+                        else:
+                            widths.append(0)
+                    required_width = sum(widths) + spacing * (cols - 1)
+                    if required_width <= usable_width:
+                        columns = cols
+                        break
+
+                # Clear existing stretches
+                for index in range(grid.columnCount()):
+                    grid.setColumnStretch(index, 0)
+
+                # Reposition cells
+                for index, cell in enumerate(cells):
+                    if cell is not None:
+                        grid.removeItem(cell)
+                        row, column = divmod(index, columns)
+                        grid.addLayout(cell, row, column)
+
+                # Force the empty column to absorb all remaining space
+                grid.setColumnStretch(columns, 1)
 
         def show_nominal(self: Self, settings: AcquisitionSettings | None, line_hz: float | None = None):
             """
@@ -3940,7 +4090,15 @@ def run_oscilloscope(argv: list[str]) -> int:
 
             self.status = label("Read hardware to discover the two scanner slots.", muted=True)
             self.status.setWordWrap(True)
-            content.addWidget(self.status)
+            self.error_detail = ""
+            self.error_details = button("Error details", "mdi6.information-outline")
+            self.error_details.clicked.connect(lambda: show_error_details(self, self.error_detail))
+            self.error_details.hide()
+
+            feedback = QHBoxLayout()
+            feedback.addWidget(self.status, 1)
+            feedback.addWidget(self.error_details)
+            content.addLayout(feedback)
 
             actions = QHBoxLayout()
 
@@ -3997,6 +4155,7 @@ def run_oscilloscope(argv: list[str]) -> int:
             self.hardware.clear()
 
             self.status.setText("Read hardware at the selected VISA address.")
+            self.error_details.hide()
             self.update_controls()
 
         def start_task(self: Self, resource: str | None, action: Callable[[SMUKeithleyDAQ6510], object], on_result: Callable[[object], None], message: str):
@@ -4011,6 +4170,7 @@ def run_oscilloscope(argv: list[str]) -> int:
             self.worker = worker
             self.on_result = on_result
             self.status.setText(message)
+            self.error_details.hide()
 
             worker.finished.connect(self.finish_task)
             self.update_controls()
@@ -4027,7 +4187,10 @@ def run_oscilloscope(argv: list[str]) -> int:
             self.on_result = None
 
             if worker.failure:
-                self.status.setText(worker.failure)
+                self.error_detail = worker.failure
+                summary = self.error_detail.splitlines()[0]
+                self.status.setText(summary)
+                self.error_details.show()
                 self.discover.setText("Read hardware")
 
             elif callback is not None:
@@ -4274,7 +4437,7 @@ def run_oscilloscope(argv: list[str]) -> int:
         Pause freezes the displayed snapshot without interrupting the instrument or CSV.
         """
 
-        view: "ScopeWindow"
+        view: ScopeWindow
         resource: str | None
         scratch: TemporaryDirectory[str]
         timer: QTimer
@@ -4419,6 +4582,7 @@ def run_oscilloscope(argv: list[str]) -> int:
             self.view.set_status("Connecting", "mdi6.lan-pending", color=controls()["wait"])
             self.view.message.setText("Opening a VISA session with the DAQ6510\u2026")
             self.view.message.setToolTip("")
+            self.view.error_details.hide()
 
             self.running = True
             capture.start()
@@ -4542,12 +4706,7 @@ def run_oscilloscope(argv: list[str]) -> int:
 
             if capture.failure:
                 detail: str = capture.failure
-                lines = detail.splitlines()
-                summary: str = lines[0]
-
-                self.view.set_status("Disconnected", "mdi6.lan-disconnect", detail, color=KEITHLEY_RED)
-                self.view.message.setText(summary)
-                self.view.message.setToolTip(detail)
+                self.view.show_capture_error(detail)
             else:
                 stopped = capture.stop_event.is_set()
                 status: str = "Stopped" if stopped else "Complete"
@@ -4727,13 +4886,13 @@ def run_oscilloscope(argv: list[str]) -> int:
             brand_icon: QIcon = icon("mdi6.waveform", color=KEITHLEY_RED)
             self.setWindowTitle("Current Oscilloscope | Keithley DAQ6510")
             self.setWindowIcon(brand_icon)
-            self.setMinimumSize(720, 600)
-            self.resize(880, 960)
 
             # Let advanced settings expand without forcing the window to grow.
             scroll = QScrollArea()
             scroll.setWidgetResizable(True)
             scroll.setFrameShape(QFrame.Shape.NoFrame)
+            scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
             # QScrollArea scrolls one child. Put every section on the same page.
             page = QWidget()
@@ -4744,8 +4903,18 @@ def run_oscilloscope(argv: list[str]) -> int:
             body.setContentsMargins(0, 0, 0, 0)
             body.addWidget(scroll)
 
-            # Stack the sections inside the viewport so their spacing scrolls with the page.
-            content = QVBoxLayout(page)
+            # Center the dashboard inside the scrollable page. The outer
+            # stretches absorb any width beyond the dashboard's preferred span.
+            page_layout = QHBoxLayout(page)
+            page_layout.setContentsMargins(0, 0, 0, 0)
+            page_layout.addStretch()
+            self.dashboard = QWidget()
+            self.dashboard.setMaximumWidth(1600)
+            page_layout.addWidget(self.dashboard, 1)
+            page_layout.addStretch()
+
+            # Stack the panels so the graph can take the available height.
+            content = QVBoxLayout(self.dashboard)
             content.setContentsMargins(22, 18, 22, 18)
             content.setSpacing(12)
 
@@ -4756,30 +4925,83 @@ def run_oscilloscope(argv: list[str]) -> int:
             self.settings = Settings(profiles)
             content.addWidget(self.settings)
 
-            graph_heading = QHBoxLayout()
+            # Keep the chart and its controls together when the metrics go beside them.
+            self.capture_view = QWidget()
+            capture = QVBoxLayout(self.capture_view)
+            capture.setContentsMargins(0, 0, 0, 0)
+            capture.setSpacing(12)
+
+            # Stack the channel beneath the title so its length cannot shift the heading.
+            graph_heading = QVBoxLayout()
+            graph_heading.setSpacing(2)
             graph_title = label("Live current waveform", size=12, bold=True)
+            graph_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
             graph_heading.addWidget(graph_title)
-            graph_heading.addStretch()
 
             self.channel = label("", muted=True)
+            self.channel.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.channel.setWordWrap(True)
             graph_heading.addWidget(self.channel)
-            content.addLayout(graph_heading)
+            capture.addLayout(graph_heading)
 
             self.waveform = Waveform()
-            content.addWidget(self.waveform)
+            capture.addWidget(self.waveform, 1)
             actions = self.action_bar()
-            content.addLayout(actions)
+            capture.addLayout(actions)
 
             self.message = label("Open Channels to discover and select an input on the DAQ6510.", muted=True)
+            self.message.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self.message.setWordWrap(True)
-            content.addWidget(self.message)
+            self.error_detail = ""
+            self.error_details = button("Error details", "mdi6.information-outline")
+            self.error_details.clicked.connect(lambda: show_error_details(self, self.error_detail))
+            self.error_details.hide()
 
+            feedback = QHBoxLayout()
+            feedback.addWidget(self.message, 1)
+            feedback.addWidget(self.error_details, alignment=Qt.AlignmentFlag.AlignTop)
+            capture.addLayout(feedback)
+
+            capture.addStretch()
             self.metrics = Metrics()
+
+            # The waveform and both metrics cards share the same width in a vertical stack.
+            content.addWidget(self.capture_view, 1)
             content.addWidget(self.metrics)
             content.addStretch()
             # The controller connects signals to controls only after every control exists.
             self.controller = ScopeController(self, resource)
             self.channels.clicked.connect(self.configure_channels)
+
+            # Size the initial window to the current screen in Qt logical pixels.
+            self.scrollbar_width = scroll.verticalScrollBar().sizeHint().width()
+            minimum_width = self.dashboard.minimumSizeHint().width() + self.scrollbar_width
+            self.setMinimumSize(minimum_width, 480)
+            screen = self.screen().availableGeometry()
+            height = min(900, round(screen.height() * 0.88))
+            width = min(round(height * 1.45), round(screen.width() * 0.94))
+            self.resize(width, height)
+            window_width = self.width()
+            self.arrange_dashboard(window_width)
+
+        def arrange_dashboard(self: Self, window_width: int):
+            """
+            Reflow the advanced form before its current minimum size constrains a resize.
+            Reserve room for the scrollbar so toggling the form does not change its columns.
+            """
+            available_width = window_width - self.scrollbar_width
+            dashboard_width = min(available_width, self.dashboard.maximumWidth())
+            margins = self.dashboard.layout().contentsMargins()
+            card_width = dashboard_width - margins.left() - margins.right()
+            self.settings.arrange_fields(card_width)
+            self.metrics.arrange_fields(card_width)
+
+        def resizeEvent(self: Self, event: QResizeEvent):
+            """Update the form and metric columns for the new dashboard width."""
+            size = event.size()
+            width = size.width()
+            self.arrange_dashboard(width)
+            super().resizeEvent(event)
 
         def configure_channels(self: Self):
             """Keep instrument configuration separate from the acquisition worker."""
@@ -4796,6 +5018,7 @@ def run_oscilloscope(argv: list[str]) -> int:
                 self.controller.resource = state.resource
                 self.settings.select_channel(selected, state.line_hz)
                 self.message.setText("Capture uses the scope's DC voltage range, NPLC, and local shunt value.")
+                self.error_details.hide()
 
             dialog.deleteLater()
 
@@ -4877,7 +5100,7 @@ def run_oscilloscope(argv: list[str]) -> int:
             for control in (*run_controls, *export_controls):
                 controls.addWidget(control)
 
-            controls.addStretch()
+            controls.setAlignment(Qt.AlignmentFlag.AlignHCenter)
             return controls
 
         def set_status(self: Self, text: str, glyph: str, detail: str = "", color: str | None = None):
@@ -4901,6 +5124,14 @@ def run_oscilloscope(argv: list[str]) -> int:
             self.status.setPalette(palette)
             self.status.setText(text)
             self.status.setToolTip(detail)
+
+        def show_capture_error(self: Self, detail: str):
+            """Show the capture error summary below the chart and retain the full report."""
+            self.error_detail = detail
+            summary = detail.splitlines()[0]
+            self.set_status("Disconnected", "mdi6.lan-disconnect", color=KEITHLEY_RED)
+            self.message.setText(summary)
+            self.error_details.show()
 
         def closeEvent(self: Self, event: QCloseEvent):
             """
@@ -4936,6 +5167,8 @@ def run_oscilloscope(argv: list[str]) -> int:
 
         log_level: int = logging.DEBUG if args.debug else logging.INFO
         logging.basicConfig(level=log_level, format="%(message)s")
+
+        QGuiApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
 
         qt_args: list[str] = [sys.argv[0]]
         app = QApplication(qt_args)
