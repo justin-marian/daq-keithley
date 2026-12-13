@@ -13,6 +13,7 @@ from PySide6.QtCore import QLocale
 from PySide6.QtCore import Signal
 from PySide6.QtGui import QDoubleValidator
 from PySide6.QtGui import QIntValidator
+from PySide6.QtWidgets import QBoxLayout
 from PySide6.QtWidgets import QComboBox
 from PySide6.QtWidgets import QFrame
 from PySide6.QtWidgets import QGridLayout
@@ -120,11 +121,13 @@ class Settings(QFrame):
         layout.addWidget(card)
 
         content = QVBoxLayout(card)
+        self.card_layout = content
         content.setContentsMargins(16, 12, 16, 14)
         content.setSpacing(10)
 
-        # Heading: title on the left, toggle button on the right.
+        # Keep the title on the left and the toggle at the right edge of the card.
         heading = QHBoxLayout()
+        heading.setSpacing(12)
         title = label("Measurement configuration", size=11, bold=True)
         heading.addWidget(title)
         heading.addStretch()
@@ -146,7 +149,7 @@ class Settings(QFrame):
         self.time_window = choices(window_labels, window_index)
 
         primary = QGridLayout()
-        primary.setColumnStretch(0, 1)
+        primary.setColumnStretch(0, 2)
         primary.setColumnStretch(1, 1)
         primary.setHorizontalSpacing(16)
 
@@ -159,9 +162,18 @@ class Settings(QFrame):
 
         self.profile_picker = picker
         picker.setVisible(bool(configured))
-        primary.addWidget(picker, 2, 0)
+        self.channel.setVisible(not configured)
 
-        add_field(primary, 0, 0, "Scanner input", self.channel)
+        # Align the scanner and time-window controls. Show the hardware
+        # label below the picker only when no INI profile is selected.
+        channel_field = QWidget()
+        channel_controls = QVBoxLayout(channel_field)
+        channel_controls.setContentsMargins(0, 0, 0, 0)
+        channel_controls.setSpacing(4)
+        channel_controls.addWidget(picker)
+        channel_controls.addWidget(self.channel)
+
+        add_field(primary, 0, 0, "Scanner input", channel_field)
         add_field(primary, 0, 1, "Time window", self.time_window)
         content.addLayout(primary)
 
@@ -222,21 +234,28 @@ class Settings(QFrame):
         self.count.setMinimumHeight(30)
         self.count.setValidator(count_validator)
 
-        # Grid registration: two columns, one caption above each editor.
+        # Pair the timing inputs and measurement inputs in two grids. On a
+        # wide card the grids share a row. A narrow card stacks them in order.
         layout = QVBoxLayout(self.details)
         layout.setContentsMargins(0, 0, 0, 0)
+        self.detail_fields = QBoxLayout(QBoxLayout.Direction.TopToBottom)
+        self.detail_fields.setSpacing(12)
+        layout.addLayout(self.detail_fields)
 
-        grid = QGridLayout()
-        grid.setColumnStretch(0, 1)
-        grid.setColumnStretch(1, 1)
-        grid.setHorizontalSpacing(16)
+        self.timing_fields = QGridLayout()
+        self.range_fields = QGridLayout()
+        for grid in (self.timing_fields, self.range_fields):
+            grid.setColumnStretch(0, 1)
+            grid.setColumnStretch(1, 1)
+            grid.setHorizontalSpacing(16)
+            self.detail_fields.addLayout(grid, 1)
 
-        add_field(grid, 0, 0, "Sample rate (Hz)", self.rate)
-        add_field(grid, 0, 1, "NPLC", self.nplc)
-        add_field(grid, 1, 0, "Line frequency for preview", self.line)
-        add_field(grid, 1, 1, "Shunt resistance (\u03a9)", self.shunt)
-        add_field(grid, 2, 0, "DC voltage range", self.voltage_range)
-        add_field(grid, 2, 1, "Acquisition mode", self.mode)
+        add_field(self.timing_fields, 0, 0, "Sample rate (Hz)", self.rate)
+        add_field(self.timing_fields, 0, 1, "NPLC", self.nplc)
+        add_field(self.timing_fields, 1, 0, "Line frequency for preview", self.line)
+        add_field(self.timing_fields, 1, 1, "Shunt resistance (\u03a9)", self.shunt)
+        add_field(self.range_fields, 0, 0, "DC voltage range", self.voltage_range)
+        add_field(self.range_fields, 0, 1, "Acquisition mode", self.mode)
 
         # Stacked extent: match page order to the mode list so Qt can switch
         # between them without a mapping table.
@@ -260,14 +279,32 @@ class Settings(QFrame):
         autozero_text: str = "On" if AUTOZERO else "Off \u00b7 instrument setup"
         autozero_label = label("Autozero", muted=True)
         self.autozero_value = label(autozero_text)
-        grid.addWidget(extent, 6, 0, 2, 1)
-        grid.addWidget(autozero_label, 6, 1)
-        grid.addWidget(self.autozero_value, 7, 1)
-        layout.addLayout(grid)
+        self.range_fields.addWidget(extent, 2, 0, 2, 1)
+        self.range_fields.addWidget(autozero_label, 2, 1)
+        self.range_fields.addWidget(self.autozero_value, 3, 1)
 
         note = label("Settings are applied on Start. The DAQ6510 reads its own line frequency for acquisition.", muted=True)
         note.setWordWrap(True)
         layout.addWidget(note)
+
+    def arrange_fields(self: Self, card_width: int):
+        """
+        Place the advanced editor grids side by side when two equal-width grids fit.
+        Use Qt's size hints so the breakpoint follows the font and theme.
+        """
+        margins = self.card_layout.contentsMargins()
+        usable_width = card_width - margins.left() - margins.right()
+
+        timing_width = self.timing_fields.sizeHint().width()
+        range_width = self.range_fields.sizeHint().width()
+        advanced_width = 2 * max(timing_width, range_width) + self.detail_fields.spacing()
+
+        direction = QBoxLayout.Direction.TopToBottom
+        if usable_width >= advanced_width:
+            direction = QBoxLayout.Direction.LeftToRight
+
+        if self.detail_fields.direction() != direction:
+            self.detail_fields.setDirection(direction)
 
     def show_details(self: Self, visible: bool) :
         """Toggle the advanced editors and relabel the button to match."""
@@ -286,7 +323,7 @@ class Settings(QFrame):
     def load_profile(self: Self, profile: CaptureProfile):
         """Load a run's editable values, leaving the persisted INI unchanged."""
         self.profile = profile
-        self.channel.setText(profile.title)
+        self.channel.hide()
 
         autozero_text = "On" if profile.autozero else "Off"
 
@@ -345,6 +382,7 @@ class Settings(QFrame):
             title = f"{values.label} · {title}"
 
         self.channel.setText(title)
+        self.channel.show()
 
         nplc = NPLC
         voltage_range = RANGE_V
