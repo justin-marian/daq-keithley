@@ -15,11 +15,11 @@ from pathlib import Path
 from typing import NoReturn
 from typing import Self
 
-import pyvisa
+from pyvisa.errors import VisaIOError
 
 from daq_keithley.constants import CHANNEL_CONFIG_PATH
-from daq_keithley.constants import MAX_DURATION_S
 from daq_keithley.constants import MIN_DURATION_S
+from daq_keithley.constants import MAX_DURATION_S
 
 from daq_keithley.channels import find_capture_profile
 from daq_keithley.channels import load_capture_profiles
@@ -28,7 +28,6 @@ from daq_keithley.channels import CaptureProfile
 
 from daq_keithley.connection import open_daq
 from daq_keithley.connection import describe_visa_error
-
 from daq_keithley.instrument import sample_interval_s
 from daq_keithley.streamer import BufferStreamer
 
@@ -223,7 +222,7 @@ def main(argv: list[str] | None = None) -> int:
         logger.error("Error: measurement interrupted by user.")
         interrupt_exit = 130
         return interrupt_exit
-    except pyvisa.errors.VisaIOError as error:
+    except VisaIOError as error:
         logger.error(describe_visa_error(error))
         EXIT_FAILURE_VISA = 2
         return EXIT_FAILURE_VISA
