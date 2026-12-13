@@ -48,6 +48,7 @@ from daq_keithley.instrument import SMUKeithleyDAQ6510
 
 from daq_keithley.gui.widgets import button
 from daq_keithley.gui.widgets import label
+from daq_keithley.gui.widgets import show_error_details
 
 
 class ConfigurationWorker(QThread):
@@ -312,7 +313,15 @@ class ChannelConfiguration(QDialog):
 
         self.status = label("Read hardware to discover the two scanner slots.", muted=True)
         self.status.setWordWrap(True)
-        content.addWidget(self.status)
+        self.error_detail = ""
+        self.error_details = button("Error details", "mdi6.information-outline")
+        self.error_details.clicked.connect(lambda: show_error_details(self, self.error_detail))
+        self.error_details.hide()
+
+        feedback = QHBoxLayout()
+        feedback.addWidget(self.status, 1)
+        feedback.addWidget(self.error_details)
+        content.addLayout(feedback)
 
         actions = QHBoxLayout()
 
@@ -369,6 +378,7 @@ class ChannelConfiguration(QDialog):
         self.hardware.clear()
 
         self.status.setText("Read hardware at the selected VISA address.")
+        self.error_details.hide()
         self.update_controls()
 
     def start_task(self: Self, resource: str | None, action: Callable[[SMUKeithleyDAQ6510], object], on_result: Callable[[object], None], message: str):
@@ -383,6 +393,7 @@ class ChannelConfiguration(QDialog):
         self.worker = worker
         self.on_result = on_result
         self.status.setText(message)
+        self.error_details.hide()
 
         worker.finished.connect(self.finish_task)
         self.update_controls()
@@ -399,7 +410,11 @@ class ChannelConfiguration(QDialog):
         self.on_result = None
 
         if worker.failure:
-            self.status.setText(worker.failure)
+            self.error_detail = worker.failure
+            summary = self.error_detail.splitlines()[0]
+            self.status.setText(summary)
+
+            self.error_details.show()
             self.discover.setText("Read hardware")
 
         elif callback is not None:
