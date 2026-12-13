@@ -11,8 +11,9 @@ import time
 
 from typing import Self
 
-import pyvisa
+from pyvisa import ResourceManager
 from pyvisa.resources import MessageBasedResource
+from pyvisa.errors import VisaIOError
 
 from daq_keithley.constants import BUFFER
 from daq_keithley.constants import NPLC
@@ -62,7 +63,7 @@ class SMUKeithleyDAQ6510:
     The measurement aperture and buffer capacity are available after their respective setup methods.
     """
 
-    def __init__(self: Self, rm: pyvisa.ResourceManager, inst: MessageBasedResource, resource_name: str):
+    def __init__(self: Self, rm: ResourceManager, inst: MessageBasedResource, resource_name: str):
         self.rm = rm
         self.inst = inst
         self.resource_name = resource_name
@@ -424,7 +425,7 @@ class SMUKeithleyDAQ6510:
 
         try:
             raw = self.query_binary(command)
-        except pyvisa.errors.VisaIOError as error:
+        except VisaIOError as error:
             detail = ""
             try:
                 self.raise_on_instrument_error("TRAC:DATA?")
