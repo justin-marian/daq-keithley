@@ -1,12 +1,18 @@
-
 [project]
-name = "daq-controller"
+name = "daq-keithley"
 version = "1.0.0"
 description = "SCPI [Keithley DAQ6510] current measurement tool with a window oscilloscope view."
 readme = "README.md"
 requires-python = ">=3.12"
 keywords = ["daq", "direct-current", "keithley", "pyvisa", "real-time-measurement"]
-dependencies = ["matplotlib", "plotly", "pydantic>=2,<3", "PySide6-Essentials", "PyVISA", "QtAwesome"]
+dependencies = [
+    "zeroconf", "psutil", "matplotlib", "plotly",
+    "pyvisa_py", "pyusb", "pyserial",
+    "libusb-package", # "gpib-ctypes",
+    "pydantic>=2,<3",
+    "PySide6-Essentials",
+    "PyVISA", "QtAwesome"
+]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
@@ -23,7 +29,7 @@ Issues = "https://github.com/justin-marian/daq-keithley/issues"
 Documentation = "https://www.tek.com/en/sitewide-content/manuals/m/o/d/model-daq6510-data-acquisition-and-multimeter-system-reference-manual"
 
 [project.optional-dependencies]
-dev = ["build",  "pytest>=9.2.0", "pytest-cov", "ruff", "twine"]
+dev = ["build",  "pytest>=9.2.0", "pytest-cov", "ruff", "twine", "taskipy"]
 
 [build-system]
 requires = ["setuptools>=61"]
