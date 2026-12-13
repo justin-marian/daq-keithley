@@ -3,14 +3,14 @@ VISA discovery and the session that opens the DAQ6510.
 Owns the connection lifecycle: 
    * probing backends, choosing a resource, and opening a bounded session with the timeouts the rest of the app relies on.
 """
-
+import warnings
 import logging
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import cast
 
-import pyvisa
+from pyvisa import ResourceManager
 from pyvisa.resources import MessageBasedResource
 from pyvisa.errors import VisaIOError
 
@@ -20,6 +20,9 @@ from daq_keithley.constants import OPEN_TIMEOUT_MS
 from daq_keithley.constants import MEASUREMENT_TIMEOUT_MS
 
 from daq_keithley.instrument import SMUKeithleyDAQ6510
+
+# Windows systems may not have the underlying C library for GPIB - desn;t appear after NI-VISA is installed
+warnings.filterwarnings("ignore", category=UserWarning, module="gpib_ctypes")
 
 logger = logging.getLogger(__name__)
 
@@ -37,31 +40,21 @@ VISA_ERROR_HINTS: dict[str, str] = {
     "VI_ERROR_NLISTENERS":          "no VISA listeners available"
 }
 
-CONNECTION_CHECKLIST: tuple[str, ...] = (
-    "",
-    "Checklist (most common causes first):",
-    # ===========================================================================================================
-    "  1. Another program owns the instrument: close KickStart, TSP Toolkit, NI MAX, the VISA",
-    "  Interactive Control and any python.exe left over from an interrupted run (Task Manager).",
-    # ===========================================================================================================
-    "  2. Power-cycle the DAQ6510 and unplug/replug the USB cable. A run that was killed while the",
-    "  trigger model was running can leave the USBTMC session stuck.",
-    # ===========================================================================================================
-    "  3. Use the REAR USB Type-B port (not the front USB host port), a direct port, no hub.",
-    # ===========================================================================================================
-    "  4. The device must show up in NI MAX or the Keithley Configuration Panel as",
-    "  USB0::0x05E6::0x6510::<serial>::INSTR. If it does not, install NI-VISA / Keithley I/O Layer.",
-    # ===========================================================================================================
-    '  5. If it does show up there, pass the exact string: --resource "USB0::0x05E6::0x6510::<serial>::INSTR"',
-    "  (also printed on the instrument: MENU > Communication > USB).",
-    # ===========================================================================================================
-    "  6. pyvisa-py only works if the device is bound to a libusb driver, which breaks NI-VISA for it.",
-    "  Do not mix the two on the same machine.",
-    # ===========================================================================================================
-    '  7. LAN alternative (unplug USB first, USB has priority): --resource "TCPIP0::<ip>::inst0::INSTR"',
-    ""
-)
-
+CONNECTION_CHECKLIST = """Checklist (most common causes first):
+  1. Another program owns the instrument:
+     \u00b7 close KickStart, TSP Toolkit, NI MAX, the VISA Interactive Control
+     \u00b7 any python.exe left over from an interrupted run (Task Manager).
+  2. Power-cycle the DAQ6510 and unplug/replug the USB cable.
+     \u00b7 A run that was killed while the trigger model was running can leave the USBTMC session stuck.
+  3. Use the REAR USB Type-B port (not the front USB host port), a direct port, no hub.
+  4. The device must show up in NI MAX or the Keithley Configuration Panel as USB0::0x05E6::0x6510::<serial>::INSTR.
+     \u00b7 If it does not, install NI-VISA / Keithley I/O Layer.
+  5. If it does show up there, pass the exact string: --resource "USB0::0x05E6::0x6510::<serial>::INSTR"
+     • (also printed on the instrument: MENU > Communication > USB).
+  6. pyvisa-py only works if the device is bound to a libusb driver, which breaks NI-VISA for it.
+     \u00b7 Do not mix the two on the same machine.
+  7. LAN alternative (unplug USB first, USB has priority): --resource "TCPIP0::<ip>::inst0::INSTR\"
+"""
 
 def describe_visa_error(error: VisaIOError) -> str:
     """
@@ -74,12 +67,12 @@ def describe_visa_error(error: VisaIOError) -> str:
     return f"{hint}: {detail}"
 
 
-def list_resources(rm: pyvisa.ResourceManager) -> list[str]:
+def list_resources(rm: ResourceManager) -> list[str]:
     """List addresses visible to a VISA backend; discovery failure reads as empty."""
     try:
         resources = list(rm.list_resources())
         return resources
-    except pyvisa.errors.VisaIOError as error:
+    except VisaIOError as error:
         logger.debug(f"List of available resources raised {describe_visa_error(error)}")
         return []
 
@@ -114,7 +107,7 @@ def pick_daq_resource(resources: list[str]) -> str | None:
     return best
 
 
-def open_connection(resource: str | None, timeout_ms: int) -> tuple[pyvisa.ResourceManager, MessageBasedResource, str]:
+def open_connection(resource: str | None, timeout_ms: int) -> tuple[ResourceManager, MessageBasedResource, str]:
     """
     Open a session with the selected resource and I/O timeout.
 
@@ -133,7 +126,7 @@ def open_connection(resource: str | None, timeout_ms: int) -> tuple[pyvisa.Resou
         label: str = backend or "default VISA"
 
         try:
-            rm = pyvisa.ResourceManager(backend)
+            rm = ResourceManager(backend)
         except Exception as error:
             error_text = " ".join(str(error).splitlines())
             notes.append(f"{label}: backend could not be loaded ({error_text})")
@@ -161,7 +154,7 @@ def open_connection(resource: str | None, timeout_ms: int) -> tuple[pyvisa.Resou
                     message_resource = cast(MessageBasedResource, inst)
                     return rm, message_resource, target
 
-                except pyvisa.errors.VisaIOError as error:
+                except VisaIOError as error:
                     last_error = error
                     logger.debug(f"[{label}] open_resource({target}) failed: {error.abbreviation}")
                     if attempt < attempts:
@@ -207,18 +200,28 @@ def open_daq(resource: str | None, timeout_ms: int = MEASUREMENT_TIMEOUT_MS) -> 
 
 
 def format_connection_help(resource: str | None, seen: list[str], notes: list[str], last_error: Exception | None) -> str:
+    def fmt(label: str, text: str) -> str:
+        prefix = f"{label:<30} : "
+        indent = " " * len(prefix)
+        return prefix + str(text).replace("\n", "\n" + indent)
+
     lines = ["Could not open the DAQ6510 over VISA."]
 
     if last_error is not None:
         flattened_error = " ".join(str(last_error).splitlines())
-        lines.append(f"Last VISA error : {flattened_error}")
+        lines.append(fmt("Last VISA error", flattened_error))
 
-    lines.append(f"Requested       : {resource or '(auto-detect USB0::0x05E6::0x6510::...)'}")
-    lines.append(f"Resources seen  : {', '.join(seen) if seen else 'none'}")
+    req_str = resource or '(auto-detect USB0::0x05E6::0x6510::...)'
+    lines.append(fmt("Requested", req_str))
+    
+    seen_str = ', '.join(seen) if seen else 'none'
+    lines.append(fmt("Resources seen", seen_str))
 
-    for note in notes:
-        lines.append(f"Note            : {note}")
+    if notes:
+        lines.append("")
+        for note in notes:
+            lines.append(fmt("Note", note))
 
-    lines.extend(CONNECTION_CHECKLIST)
-    message = "\n".join(lines)
-    return message
+    lines.append("")
+    lines.append(CONNECTION_CHECKLIST)
+    return "\n".join(lines)
