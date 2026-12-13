@@ -7,7 +7,13 @@ Keep every widget in the UI visually consistent.
 from PySide6.QtGui import QColor
 from PySide6.QtGui import QIcon
 from PySide6.QtGui import QPalette
+from PySide6.QtGui import QTextOption
+from PySide6.QtWidgets import QDialog
+from PySide6.QtWidgets import QDialogButtonBox
 from PySide6.QtWidgets import QFrame
+from PySide6.QtWidgets import QPlainTextEdit
+from PySide6.QtWidgets import QVBoxLayout
+from PySide6.QtWidgets import QWidget
 from PySide6.QtWidgets import QLabel
 from PySide6.QtWidgets import QPushButton
 
@@ -87,3 +93,32 @@ def panel() -> QFrame:
     frame.setBackgroundRole(QPalette.ColorRole.Base)
     frame.setAutoFillBackground(True)
     return frame
+
+
+def show_error_details(parent: QWidget, detail: str):
+    """
+    Display the complete instrument error in a scrollable, selectable view.
+
+    Wrap long VISA addresses and commands at the edge of the text area.
+    Keeping the diagnostic here lets the originating window keep its size.
+    """
+    dialog = QDialog(parent)
+    dialog.setWindowTitle("DAQ6510 error details")
+
+    width = min(parent.width(), 680)
+    height = min(parent.height(), 420)
+    dialog.resize(width, height)
+
+    text = QPlainTextEdit()
+    text.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+    text.setReadOnly(True)
+    text.setPlainText(detail)
+
+    actions = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+    actions.rejected.connect(dialog.reject)
+
+    layout = QVBoxLayout(dialog)
+    layout.addWidget(text)
+    layout.addWidget(actions)
+    dialog.exec()
+    dialog.deleteLater()
