@@ -27,11 +27,11 @@ from daq_keithley.instrument import SMUKeithleyDAQ6510
 from daq_keithley.plotting import CurrentStatistics
 from daq_keithley.plotting import CurrentSummary
 
-from daq_keithley.gui.theme import KEITHLEY_RED
 from daq_keithley.gui.theme import controls
 from daq_keithley.gui.acquisition import Acquisition
 from daq_keithley.gui.acquisition import CaptureSnapshot
 from daq_keithley.gui.config import AcquisitionSettings
+
 if TYPE_CHECKING:
     from daq_keithley.gui.window import ScopeWindow
 
@@ -207,6 +207,7 @@ class ScopeController(QObject):
         self.view.set_status("Connecting", "mdi6.lan-pending", color=controls()["wait"])
         self.view.message.setText("Opening a VISA session with the DAQ6510\u2026")
         self.view.message.setToolTip("")
+        self.view.error_details.hide()
 
         self.running = True
         capture.start()
@@ -293,7 +294,7 @@ class ScopeController(QObject):
             self.last_draw = draw
 
         values: CurrentSummary
-        if self.view.metrics.visible.isChecked():
+        if self.view.visible.isChecked():
             currents: Iterator[float] = (current for _, current in points)
             values = CurrentStatistics.from_currents(currents)
         else:
@@ -330,12 +331,7 @@ class ScopeController(QObject):
 
         if capture.failure:
             detail: str = capture.failure
-            lines = detail.splitlines()
-            summary: str = lines[0]
-
-            self.view.set_status("Disconnected", "mdi6.lan-disconnect", detail, color=KEITHLEY_RED)
-            self.view.message.setText(summary)
-            self.view.message.setToolTip(detail)
+            self.view.show_capture_error(detail)
         else:
             stopped = capture.stop_event.is_set()
             status: str = "Stopped" if stopped else "Complete"
