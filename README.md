@@ -11,7 +11,7 @@ Streams DC voltage across an external shunt, displays current in mA, and saves r
 
 Use **Python 3.12 or later** and Git with SHA-256 support. Install a VISA backend for the instrument: [Keithley I/O Layer](https://www.tek.com/en/support/software/application/850c10) (Windows) or NI-VISA / `pyvisa-py` (Linux).
 
-### Windows (PowerShell)
+### Windows (powershell)
 
 If `uv` is missing, install it with WinGet and reopen PowerShell:
 
@@ -31,7 +31,7 @@ git rev-parse HEAD  # check last commit hash to verify against the latest commit
 uv sync
 ```
 
-### Linux / macOS (Bash)
+### Linux / macOS (bash / zsh)
 
 If `uv` is missing, install it via the official installer and reload your shell:
 
