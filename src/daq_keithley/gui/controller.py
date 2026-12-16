@@ -379,7 +379,8 @@ class ScopeController(QObject):
         return Path(selected)
 
     def record(self: Self):
-        """Select a permanent CSV destination for a new or ongoing run.
+        """
+        Select a permanent CSV destination for a new or ongoing run.
 
         A new recording goes directly to the selected file.
         An ongoing run keeps its open CSV and exports it when the worker finishes:
