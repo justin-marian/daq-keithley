@@ -50,7 +50,7 @@ CONNECTION_CHECKLIST = """Checklist (most common causes first):
   4. The device must show up in NI MAX or the Keithley Configuration Panel as USB0::0x05E6::0x6510::<serial>::INSTR.
      \u00b7 If it does not, install NI-VISA / Keithley I/O Layer.
   5. If it does show up there, pass the exact string: --resource "USB0::0x05E6::0x6510::<serial>::INSTR"
-     • (also printed on the instrument: MENU > Communication > USB).
+     \u00b7 (also printed on the instrument: MENU > Communication > USB).
   6. pyvisa-py only works if the device is bound to a libusb driver, which breaks NI-VISA for it.
      \u00b7 Do not mix the two on the same machine.
   7. LAN alternative (unplug USB first, USB has priority): --resource "TCPIP0::<ip>::inst0::INSTR\"
@@ -70,7 +70,7 @@ def describe_visa_error(error: VisaIOError) -> str:
 def list_resources(rm: ResourceManager) -> list[str]:
     """List addresses visible to a VISA backend; discovery failure reads as empty."""
     try:
-        resources = list(rm.list_resources())
+        resources = list(rm.list_resources("(USB|TCPIP)?*::INSTR"))  # list(rm.list_resources())
         return resources
     except VisaIOError as error:
         logger.debug(f"List of available resources raised {describe_visa_error(error)}")
@@ -84,27 +84,23 @@ def pick_daq_resource(resources: list[str]) -> str | None:
     #  * <vendor>::<product> for USB 
     #  * <host>::<service> for TCPIP
     # so the same keyword table applies to both transports.
-    tiers = ((0, ("0X05E6::0X6510", "DAQ6510", "0X6510")), (1, ("0X05E6", "KEITHLEY")))
-    min_parts = {"USB": 5, "TCP": 4}
-
-    best: str | None = None
-    best_rank = 3
+    candidates = []
 
     for resource in resources:
-        parts = resource.upper().split("::")
-        required = min_parts.get(parts[0][:3], 0) if parts else 0
-        if len(parts) < required or parts[-1] != "INSTR":
+        address = resource.upper()
+
+        if not address.startswith(("USB", "TCPIP")) or not address.endswith("::INSTR"):
             continue
+        if "0X05E6::0X6510::" in address or "DAQ6510" in address:
+            return resource
 
-        fingerprint = "::".join(parts[1:3])
-        rank = next((r for r, ks in tiers if any(k in fingerprint for k in ks)), 2)
-        if rank < best_rank:
-            best, best_rank = resource, rank
+        candidates.append(resource)
 
-    if best is not None and best_rank > 0:
-        logger.warning(f"Selected instrument which is not a DAQ6510: {best}")
+    for resource in candidates:
+        if "0X05E6" in resource.upper() or "KEITHLEY" in resource.upper():
+            return resource
 
-    return best
+    return candidates[0] if candidates else None
 
 
 def open_connection(resource: str | None, timeout_ms: int) -> tuple[ResourceManager, MessageBasedResource, str]:
@@ -117,63 +113,37 @@ def open_connection(resource: str | None, timeout_ms: int) -> tuple[ResourceMana
     Each backend uses a one manager for both discovery and opening, so the address seen in discovery is the one opened.
     On total failure the observed addresses and per-backend errors are folded into the raised exception.
     """
+    rm = ResourceManager("@ivi")
     seen: list[str] = []
-    notes: list[str] = []
-    last_error: Exception | None = None
+    last_error: VisaIOError | None = None
 
-    # Default backend first (NI-VISA / Keithley I/O Layer), then pyvisa-py as a fallback.
-    for backend, attempts in (("", CONNECT_ATTEMPTS), ("@py", 1)):
-        label: str = backend or "default VISA"
+    for attempt in range(1, CONNECT_ATTEMPTS + 1):
+        found = list_resources(rm)
+        seen = list(dict.fromkeys(seen + found))
+        target = resource or pick_daq_resource(found)
 
-        try:
-            rm = ResourceManager(backend)
-        except Exception as error:
-            error_text = " ".join(str(error).splitlines())
-            notes.append(f"{label}: backend could not be loaded ({error_text})")
-            logger.debug(f"Backend {label} unavailable: {error}")
-            continue
+        logger.debug(f"Attempt {attempt}/{CONNECT_ATTEMPTS}: resources={found}, target={target}")
 
-        for attempt in range(1, attempts + 1):
-            found = list_resources(rm)
-            for item in found:
-                if item not in seen:
-                    seen.append(item)
+        if target:
+            try:
+                inst = cast(MessageBasedResource, rm.open_resource(target, open_timeout=OPEN_TIMEOUT_MS))
+                inst.timeout = timeout_ms
 
-            target: str | None = resource or pick_daq_resource(found)
-            discovery = f"[{label}] attempt {attempt}/{attempts}: resources={found} target={target}"
-            logger.debug(discovery)
+                logger.info("VISA backend : IVI")
+                logger.info(f"Resource     : {target}")
 
-            if target:
-                try:
-                    inst = rm.open_resource(target, open_timeout=OPEN_TIMEOUT_MS)
-                    inst.timeout = timeout_ms
-                    logger.info(f"VISA backend : {label}")
-                    logger.info(f"Resource     : {target}")
+                return rm, inst, target
 
-                    # PyVISA exposes a generic Resource type here; the DAQ uses SCPI messages.
-                    message_resource = cast(MessageBasedResource, inst)
-                    return rm, message_resource, target
+            except VisaIOError as error:
+                last_error = error
+                logger.warning(f"Connection failed: {describe_visa_error(error)}")
 
-                except VisaIOError as error:
-                    last_error = error
-                    logger.debug(f"[{label}] open_resource({target}) failed: {error.abbreviation}")
-                    if attempt < attempts:
-                        retry = f"Open failed ({error.abbreviation}); retrying in {CONNECT_RETRY_S:g} s ({attempt}/{attempts})..."
-                        logger.info(retry)
+        if attempt < CONNECT_ATTEMPTS:
+            logger.info(f"Retrying in {CONNECT_RETRY_S:g} s ({attempt}/{CONNECT_ATTEMPTS})...")
+            time.sleep(CONNECT_RETRY_S)
 
-            elif attempt < attempts:
-                retry = "No DAQ6510 visible on USB yet; retrying in {CONNECT_RETRY_S:g} s ({attempt}/{attempts})..."
-                logger.info(retry)
-
-            if attempt < attempts:
-                time.sleep(CONNECT_RETRY_S)
-
-        try:
-            rm.close()
-        except Exception:
-            pass
-
-    raise RuntimeError(format_connection_help(resource, seen, notes, last_error))
+    rm.close()
+    raise RuntimeError(format_connection_help(resource, seen, [], last_error))
 
 
 @contextmanager
