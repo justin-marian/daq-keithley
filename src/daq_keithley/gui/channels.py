@@ -90,16 +90,14 @@ class ChannelForm(QWidget):
 
         # A channel can be configured from scratch. 
         # Blank optional fields retain the device's setting for the chosen measurement function.
-        self.channel = QComboBox()
         self.name = QLineEdit()
-        self.function = QComboBox()
-
         self.measurement_range = QLineEdit()
         self.measurement_range.setPlaceholderText("Keep hardware setting")
-
         self.nplc = QLineEdit()
         self.nplc.setPlaceholderText("Keep hardware setting")
 
+        self.channel = QComboBox()
+        self.function = QComboBox()
         self.autorange = QComboBox()
         self.sensor = QComboBox()
         self.thermocouple = QComboBox()
