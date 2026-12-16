@@ -43,8 +43,7 @@ class BufferStreamer(threading.Thread):
     """
     Drain a configured acquisition until its trigger completes or is stopped.
 
-    Reading positions are tracked as monotonically increasing sequence numbers, 
-    deliberately separate from the one of the slots of the instrument buffer: 
+    Reading positions are tracked as monotonically increasing sequence numbers, deliberately separate from the one of the slots of the instrument buffer: 
         * once the ring wraps, slot numbers repeat while the sequence numbers never do. 
 
     If the instrument overwrites readings before a transfer, they are accounted as lost and the drain resumes at the oldest slot still held.
