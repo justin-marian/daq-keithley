@@ -82,7 +82,7 @@ class ScopeWindow(QWidget):
         super().__init__()
 
         brand_icon: QIcon = icon("mdi6.waveform", color=KEITHLEY_RED)
-        self.setWindowTitle("Current Oscilloscope | Keithley DAQ6510")
+        self.setWindowTitle("Measurement tool | Oscilloscope")
         self.setWindowIcon(brand_icon)
 
         # Let advanced settings expand without forcing the window to grow.
