@@ -51,7 +51,6 @@ from daq_keithley.constants import VOLTAGE_FUNCTIONS
 from daq_keithley.instrument import SMUKeithleyDAQ6510
 
 
-
 @dataclass
 @with_config(ConfigDict(frozen=True, allow_inf_nan=False))
 class CaptureProfile:
@@ -395,8 +394,10 @@ def read_scanner(daq: SMUKeithleyDAQ6510) -> ScannerState:
     resource = daq.resource_name
     line_hz = daq.line_hz
     return ScannerState(
-        identity, resource, line_hz, terminals, modules, inputs,
-        scan_list, scan_count, scan_steps, scan_state, buffer, buffered
+        identity, resource, line_hz, 
+        terminals, modules, inputs,
+        scan_list, scan_count, scan_steps, scan_state, 
+        buffer, buffered
     )
 
 
@@ -600,10 +601,7 @@ def verify_scanner_identity(daq: SMUKeithleyDAQ6510, state: ScannerState):
 
 
 def read_discovered_channel(state: ScannerState, address: int, daq: SMUKeithleyDAQ6510) -> ChannelReadback:
-    """
-    Resolve a selected physical address against the last scanner inventory
-    and read its live settings from that same instrument.
-    """
+    """Resolve a selected physical address against the last scanner inventory and read its live settings from that same instrument."""
     verify_scanner_identity(daq, state)
     channel = state.input_at(address)
     return read_channel(daq, channel)
@@ -612,8 +610,8 @@ def read_discovered_channel(state: ScannerState, address: int, daq: SMUKeithleyD
 def write_configuration(daq: SMUKeithleyDAQ6510, state: ScannerState, commands: tuple[str, ...]):
     """
     Verify device identity and trigger state again immediately before writing.
-    Check each command so later settings are skipped if the instrument rejects
-    an earlier one. Accepted commands may already have taken effect.
+    Check each command so later settings are skipped if the instrument rejects an earlier one.
+    Accepted commands may already have taken effect.
     """
     verify_scanner_identity(daq, state)
     daq.require_idle()
@@ -634,10 +632,9 @@ def apply_channel_configuration(
     """
     Apply a reviewed channel plan and return the settings the instrument accepted.
 
-    Read the input again before writing so front-panel edits made after the
-    preview are preserved. Compare the returned label and function to the
-    request. Return the actual numeric settings because the instrument can
-    round a requested range to one of its supported ranges.
+    Read the input again before writing so front-panel edits made after the preview are preserved.
+    Compare the returned label and function to the request. 
+    Return the actual numeric settings because the instrument can round a requested range to one of its supported ranges.
     """
     channel = before.channel
     current = read_discovered_channel(state, channel.address, daq)
@@ -665,8 +662,7 @@ def apply_scan_configuration(
     Apply a reviewed scan plan if the device's list and count are still current.
 
     After writing, compare the count and any replaced list with the request.
-    Expand numerical ranges before comparing so equivalent instrument
-    responses are accepted even when formatted differently.
+    Expand numerical ranges before comparing so equivalent instrument responses are accepted even when formatted differently.
     """
     verify_scanner_identity(daq, state)
     daq.require_idle()
@@ -701,9 +697,8 @@ def resolve_channel(daq: SMUKeithleyDAQ6510, requested: str) -> str:
     """
     Resolve a CLI argument to the physical address of a discovered voltage input.
 
-    Compare against live hardware labels and return the address used by the
-    acquisition driver. A label is optional, so an address also works on a
-    newly installed card.
+    Compare against live hardware labels and return the address used by the acquisition driver. 
+    A label is optional, so an address also works on a newly installed card.
     """
     daq.require_idle()
     daq.raise_on_instrument_error("before channel selection")
@@ -778,9 +773,11 @@ def save_scanner(path: Path, state: ScannerState, readings: tuple[ChannelReadbac
         section = config[f"channel.{reading.channel.address}"]
         for source in (reading.values, reading):
             for field in fields(source):
+
                 key = field.name
                 if key in ("channel", "values"):
                     continue
+
                 value = getattr(source, key)
                 if value is not None and value != "":
                     section[key] = str(value)
