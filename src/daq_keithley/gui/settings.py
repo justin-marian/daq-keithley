@@ -316,6 +316,7 @@ class Settings(QFrame):
         """Fill the capture editors from the selected INI section."""
         if index < 0:
             return
+
         self.selected_channel = None
         profile = self.configured_channels[index]
         self.load_profile(profile)
@@ -362,6 +363,7 @@ class Settings(QFrame):
         self.selected_channel = readback
         self.profile = None
         self.profile_picker.setCurrentIndex(-1)
+
         channel = readback.channel
         address = str(channel.address)
         profile = find_capture_profile(self.configured_channels, address)
@@ -371,9 +373,11 @@ class Settings(QFrame):
 
         autozero_text = "On" if AUTOZERO else "Off"
         self.autozero_value.setText(autozero_text)
+
         self.rate.setText(f"{RATE_HZ:g}")
         self.shunt.setText(f"{SHUNT_OHM:g}")
         self.duration.setText(f"{DURATION_S:g}")
+
         self.mode.setCurrentIndex(0)
         values = readback.values
 
