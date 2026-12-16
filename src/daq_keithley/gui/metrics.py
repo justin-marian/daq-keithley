@@ -56,8 +56,8 @@ def nominal_values(settings: AcquisitionSettings, actual_line_hz: float | None =
     """
     Describe the configured timing and range as display-ready strings.
     Timing is nominal and excludes per-reading overhead:
-        * DurationLoop relies on the estimated count.
-        * SimpleLoop overrides it with the count it read.
+        * **DurationLoop** - relies on the estimated count.
+        * **SimpleLoop** - overrides it with the count it read.
     """
     line_hz = settings.line_hz if actual_line_hz is None else actual_line_hz
 
